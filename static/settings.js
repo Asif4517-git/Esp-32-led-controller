@@ -242,6 +242,7 @@ function onConfigLoaded(cfg) {
 /* -------------------------------------------------------------- bind events */
 
 document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('settingsLedfxToggle').addEventListener('click',async e=>{const btn=e.target;btn.disabled=true;try{await apiPost('/api/ledfx',{enabled:!LED.config.ledfx_enabled});LED.config=await apiGet('/api/config');}catch(err){toast(err.message,'error');}finally{btn.disabled=false;}});
     // Deep link: /settings#performance opens that tab directly
     const hash = location.hash.replace('#', '');
     if (hash) document.querySelector(`.tab[data-tab="${hash}"]`)?.click();
@@ -371,6 +372,12 @@ function onStatusUpdate(data) {
 
     // Audio panel
     const audio = document.getElementById('audioDevice');
+    const ledfxButton=document.getElementById('settingsLedfxToggle');
+    const localMusic=document.getElementById('controllerMusicOptions');
+    if(localMusic)localMusic.style.display=cfg.ledfx_enabled?'none':'';
+    if(ledfxButton)ledfxButton.textContent=cfg.ledfx_enabled?'Turn LedFx off':'Turn LedFx on';
+    const ledfxStatus=document.getElementById('settingsLedfxStatus');
+    if(ledfxStatus)ledfxStatus.textContent=data.ledfx?.error || (data.ledfx?.active?'LedFx is ON.':cfg.ledfx_enabled?'Waiting for Music mode…':'LedFx is off.');
     if (audio) {
         audio.textContent = data.audio?.device_name
             || (cfg.music_source === 'mic' ? 'Microphone' : 'System loopback');

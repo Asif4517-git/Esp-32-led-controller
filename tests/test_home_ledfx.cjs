@@ -1,0 +1,23 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
+const path=require('node:path');
+test('home initializes before status arrives and displays LedFx owner accurately',()=>{
+    const nodes=new Map();
+    const element=id=>{if(!nodes.has(id))nodes.set(id,{textContent:'',style:{},classList:{add(){},remove(){}},hidden:false,disabled:false});return nodes.get(id);};
+    const context=vm.createContext({document:{getElementById:element,querySelectorAll:()=>[]},perfRampAt:()=>[0,0,0]});
+    const html=fs.readFileSync(path.join(__dirname,'../templates/home.html'),'utf8');
+    vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],context);
+    vm.runInContext('buildPreview=()=>{};markActive=()=>{};renderOptions=()=>{};paintPreview=()=>{};',context);
+    vm.runInContext("onConfigLoaded({mode:'music',ledfx_enabled:true})",context);
+    vm.runInContext("onStatusUpdate({config:{mode:'music',ledfx_enabled:true},ledfx:{active:true},device_online:true})",context);
+    assert.match(element('ledfxMusicStatus').textContent,/LedFx is ON/);
+    assert.equal(element('optRenderer').disabled,true);
+    assert.equal(element('ledPreview').hidden,true);
+    assert.equal(element('stFps').textContent,'LedFx');
+    vm.runInContext("onStatusUpdate({config:{mode:'music',ledfx_enabled:false},ledfx:{active:false},device_online:true})",context);
+    assert.equal(element('ledfxMusicStatus').textContent,'LedFx is off.');
+    assert.equal(element('optRenderer').disabled,false);
+    assert.equal(element('ledPreview').hidden,false);
+});

@@ -32,12 +32,25 @@ ESP32 animate its own effects.
 
 **By Asif** · Windows 10/11 · WLED 0.16.x · Python 3.10+
 
+## Screenshots
+
+Captured from the running controller interface:
+
+| Home dashboard | LedFx studio |
+|---|---|
+| ![Home dashboard](assets/screenshots/home-dashboard.jpg) | ![LedFx studio](assets/screenshots/ledfx-studio.jpg) |
+
+| Sound Settings | Custom lighting and WLED palettes |
+|---|---|
+| ![Sound Settings](assets/screenshots/sound-settings.jpg) | ![Custom lighting and palettes](assets/screenshots/custom-lighting.jpg) |
+
 ## Modes
 
 | Mode | What the strip does |
 |---|---|
 | **Performance** | Shows CPU, RAM and GPU one at a time, rotating every few seconds. Each metric has its own three-colour ramp (0 %, 50 %, 100 % load). |
 | **Music** | Captures system audio through WASAPI loopback (or a microphone), runs an FFT, and drives 12 visual renderers with beat detection and WLED palettes. |
+| **Sound Settings** | Controls both Windows output endpoints through Core Audio and manages real per-output Equalizer APO profiles, live levels and lighting sensitivities. |
 | **Screen** | Mirrors the display using dominant colour, average, vertical bands or edge zones — with white/grey ignored so accent colours stay accurate. |
 | **Custom** | Hands control to WLED's own effects, colours and palettes over HTTP, so the ESP32 animates smoothly on its own. |
 | **Off** | Fades to black and releases the strip back to WLED. |
@@ -77,6 +90,9 @@ ESP-32-LED-Controller/
 ├── app_v2.py              # current app: modes, control loop, Flask routes
 ├── app.py                 # original single-mode version (legacy)
 ├── audio_capture.py       # WASAPI loopback and microphone capture
+├── audio_monitor.py       # on-demand Sound page loopback visualizer
+├── audio_dsp.py           # Equalizer APO profiles and generated filters
+├── windows_audio.py       # Windows Core Audio endpoints, volume and meters
 ├── audio_analysis.py      # FFT, AGC, beat detection, spectrum bands
 ├── music_renderers.py     # 12 music visual effects
 ├── screen_capture.py      # screen grab, colour extraction, easing
@@ -88,15 +104,16 @@ ESP-32-LED-Controller/
 ├── create_shortcut.ps1    # desktop + startup shortcuts for Windows
 ├── requirements.txt
 ├── config.example.json    # every setting with its default
-├── static/                # v2.js, v2.css, settings.js, custom.js, script.js, style.css
-├── templates/             # base.html, home.html, settings.html, custom.html, index.html
+├── static/                # includes v2.js/v2.css and Sound page assets
+├── templates/             # base, home, settings, custom and Sound pages
 ├── docs/
 │   ├── WLED-SETUP.md      # flashing, Wi-Fi and strip configuration
 │   ├── TROUBLESHOOTING.md # device, audio, screen and colour fixes
 │   └── archive/           # development notes, kept for reference
 ├── tests/
 │   ├── verify_v2.py       # end-to-end check against a running dashboard
-│   └── test_music_behavior.py
+│   ├── test_music_behavior.py
+│   └── test_sound_control.py # Core Audio, DSP and Sound API tests
 ├── assets/
 │   └── banner.svg
 ├── .gitattributes         # line endings for Windows scripts
@@ -169,6 +186,101 @@ The startup shortcut lights the strip at login without opening a browser.
   Performance panel also previews all three colour ramps and links straight to
   the editor.
 
+### Sound Settings
+
+**Home → Music → Use LedFx** switches music lighting between LedFx and the
+controller. Settings → Music has the same On/Off control. See
+[LedFx integration and setup](docs/LEDFX.md). Only one lighting sender runs
+at a time; the audio router remains active.
+The integrated **LedFx studio** in Music (also available from the LedFx tab)
+adds a saved local host, output On/Off and brightness, schema-driven effects
+and presets, scenes, audio input/delay/threshold, global pause/brightness and
+live polling. It uses a same-origin Flask proxy to avoid browser CORS issues.
+
+Open **Sound** in the top navigation for Windows audio and lighting controls.
+The existing rear **Speakers (Realtek Audio)** and front **Realtek HD Audio
+2nd output** are selected by persistent Windows endpoint IDs. The app never
+silently replaces a disconnected amplifier with HDMI or a virtual cable.
+
+**Dual output router** captures CABLE Output once at 48 kHz float32. Each
+physical output gets its own digital volume, mute, balance, gain trim, 10-band
+EQ, shelves, preamp, mono, delay and optional soft limiter. Lighting uses that
+same capture. Windows volume and mute on CABLE Input are the master for both
+outputs; the two website output sliders are separate trims on top. The
+router applies the Windows level itself because this VB-Cable installation
+does not change its recorded signal when CABLE Input volume changes.
+
+1. Install the free [VB-Cable](https://vb-audio.com/Cable/) driver and restart
+   if required. No additional hardware is needed.
+2. Click **Turn on dual sound** and confirm. The app saves the previous Windows
+   defaults, sets CABLE Input as default, disables Stereo Mix Listen, and
+   starts both outputs. **Turn off dual sound** restores the saved defaults.
+   If Windows changes the default later, **Fix Windows volume** sets it back.
+3. Select physical outputs or alternate routing modes under **Advanced**.
+   An unapplied selection survives polling.
+4. Startup journals endpoint levels, Stereo Mix Listen and APO files before
+   disabling the old listener. It opens shared WASAPI streams with format
+   conversion, waits for actual progress, then sets physical levels to 100%
+   and centers hardware balance. App faders control levels digitally.
+5. Failure restores saved state. A safety Speakers default prevents an
+   otherwise silent CABLE-only path. Automatic retries use bounded backoff;
+   the original error and WASAPI HRESULT, if supplied, remain visible.
+
+**Amplifier only** uses the same cable capture with just the front output.
+**Legacy / Speakers** restores the saved Stereo Mix Listen and endpoint state,
+and selects Speakers if CABLE was default. If Listen was previously disabled,
+Legacy plays the default output alone; it does not invent a new mirror.
+Stereo Mix mirroring can couple signal level to the default endpoint even
+when Windows exposes two separate endpoint sliders. The 1% slider probe is
+explicitly not a signal-independence test.
+
+In Legacy, [Equalizer APO](https://sourceforge.net/projects/equalizerapo/)
+must be installed on both physical endpoints using **Device Selector**
+(`Configurator` in older versions). Its managed include is backed up before
+changes; **Restore APO backup** restores a selected version. A saved file or
+registry registration is reported as configured evidence, not proof of live
+processing. Direct routing bypasses only this app's include to avoid applying
+its EQ twice; unrelated APO configuration and Realtek effects are preserved.
+
+The graph edits the ten band gains; it is not a measured frequency response.
+Below it, **Moving sound — left / right** switches a stereo sweep on or off
+for the selected output. Speed and strength are saved per output. It starts
+off and never raises a channel above its normal level. This is a stereo
+effect; Dolby decoding or an Atmos license is not included. **Advanced →
+Quiet pauses** gently fades residual signals below -90 dBFS to zero after
+750 ms, then fades back in on sound. It is enabled by default in router mode.
+Both features are unavailable in Legacy mode. Electrical hiss after the
+digital audio output cannot be removed by this safeguard.
+The router additionally mutes its physical Windows outputs after a second
+without source audio and restores only its own mutes when sound resumes.
+This targets pause noise downstream of the digital silence gate. A 120 ms
+buffer provides more scheduling reserve after live ring starvation was seen.
+Intermittent analogue noise has not been confirmed eliminated by listening.
+The saved recovery journal currently records the front amplifier endpoint at
+3% volume with left/right balance at -16.7%, and the latest available stream
+logs show `AUDCLNT_E_DEVICE_INVALIDATED` during amplifier startup. These can
+make output weak or interrupted, but do not establish the cause of audible
+random noise. The app is not currently answering its Flask API, so live noise
+capture and a safe endpoint recovery could not be performed during this update.
+Loudness is a static contour, not track normalization. The soft limiter has
+unity small-signal gain and a bounded knee; a look-ahead brickwall limiter and
+dynamic loudness normalization are unavailable. Legacy APO disables both
+app-only toggles. DSP enable bypasses the profile's filters, mono and delay;
+output faders, balance and trim remain active.
+
+Saved routing restores on app launch. **Start controller and tray at Windows
+sign-in** is optional and uses a per-user startup entry. Existing startup
+shortcuts are detected; changing the switch retains the old shortcut as a
+disabled backup. The tray provides audio mute and routing plus lighting
+modes. A graceful exit restores the session and selects Speakers if CABLE
+would otherwise be silent; the next successful start reclaims CABLE only
+when the fallback is still owned by this app. A recovery journal also survives
+a forced process exit. Windows restart and physical reconnect still require
+real machine verification; no firmware changes are involved.
+
+See [the audio audit and verification guide](docs/AUDIO-CONTROL.md) for control
+coverage, root causes, measurements, rollback details and free noise checks.
+
 ### Settings
 
 | Tab | What is there |
@@ -221,7 +333,11 @@ every key with its default value.
 | `music_renderer` | `spectrum` | Music visual effect |
 | `music_source` | `system` | `system` loopback or microphone |
 | `music_fps` | `60` | Music frame rate |
-| `music_sensitivity` | `1.6` | Input gain |
+| `music_sensitivity` | `1.6` | Beat-detection threshold |
+| `music_bass_sensitivity` / `music_mid_sensitivity` / `music_treble_sensitivity` | `1.0` | Per-range gain applied to lighting analysis only |
+| `music_reaction_speed` | `0.55` | FFT attack/release response used by WLED lighting |
+| `audio_output_roles` | auto-detected | Core Audio endpoint IDs assigned to speakers and amplifier |
+| `audio_dsp_profiles` | `{}` | Persistent Equalizer APO profile keyed by output endpoint ID |
 | `screen_mode` | `dominant` | `dominant`, `average`, `bands` or `edges` |
 | `screen_monitor` | `1` | Monitor number (1-based) |
 | `screen_fps` | `30` | Target capture rate |
@@ -235,6 +351,35 @@ With the dashboard running:
 ```powershell
 python tests/verify_v2.py
 ```
+
+Unit and browser-state regressions (no network dependencies):
+
+```powershell
+python -m unittest discover -s tests -p "test_*.py" -v
+node --test tests/test_sound_ui.cjs
+```
+
+Short real audio verification, with Dual routing already running:
+
+```powershell
+python tests/verify_quick_audio.py
+```
+
+An optional long stress test is available separately:
+
+```powershell
+python tests/verify_audio_path.py --soak 660
+python tests/test_music_behavior.py
+```
+
+The audio verifier plays quiet tones through VB-Cable, records both physical
+endpoint loopbacks, checks per-output EQ/volume/mute, and restores profiles
+and source level in `finally`. The 11-minute soak is a synthetic musical
+stress signal, not a commercial music recording or a human listening test.
+Results appear in local `audio_verification.json` and on Sound. Digital
+loopback cannot prove absence of analogue hiss, hum, or acoustic distortion.
+The front amplifier's measured gain varied during short comparisons; the
+0.5 dB power-matching target is not yet verified on this PC.
 
 The script exercises the routes and mode switches over HTTP and prints a
 pass/fail summary. `tests/test_music_behavior.py` plays a test tone and checks

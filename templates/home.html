@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% set active = 'home' %}
 {% block title %}ESP 32 RGB Controller — Home{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{{ url_for('static',filename='ledfx.css') }}">{% endblock %}
 
 {% block content %}
 <div class="page-head">
@@ -89,6 +90,7 @@
     </section>
 </div>
 
+{% include '_ledfx_panel.html' %}
 <div class="panel">
     <h2>Live output</h2>
     <div class="led-preview" id="ledPreview"></div>
@@ -228,8 +230,9 @@ function renderOptions(cfg) {
     if (!body) return;
 
     const mode = cfg.mode;
-    if (renderedOptionsFor === mode) return;
-    renderedOptionsFor = mode;
+    const optionsKey=`${mode}:${!!cfg.ledfx_enabled}`;
+    if (renderedOptionsFor === optionsKey) return;
+    renderedOptionsFor = optionsKey;
     body.innerHTML = '';
     title.textContent = `${MODE_LABELS[mode] || 'Mode'} options`;
 
@@ -285,6 +288,17 @@ function renderOptions(cfg) {
     }
 
     if (mode === 'music') {
+        const ledfxPanel=el('div',{className:'sound-callout',style:'margin-bottom:18px;padding:14px;border:1px solid var(--border);border-radius:12px;'});
+        ledfxPanel.appendChild(el('strong',{textContent:'Use LedFx'}));
+        ledfxPanel.appendChild(el('p',{textContent:'Let LedFx make the music effects. Turn it off to use the controller effects.',className:'panel-note'}));
+        const ledfxBtn=el('button',{className:'btn btn-primary',textContent:cfg.ledfx_enabled?'Turn LedFx off':'Turn LedFx on'});
+        ledfxBtn.id='ledfxToggle';
+        ledfxBtn.addEventListener('click',async()=>{ledfxBtn.disabled=true;try{await apiPost('/api/ledfx',{enabled:!LED.config.ledfx_enabled});LED.config=await apiGet('/api/config');renderOptions(LED.config);}catch(err){toast(err.message,'error');}finally{ledfxBtn.disabled=false;}});
+        ledfxPanel.appendChild(ledfxBtn);
+        ledfxPanel.appendChild(el('p',{id:'ledfxMusicStatus',className:'panel-note',textContent:cfg.ledfx_enabled?'Connecting to LedFx…':'LedFx is off.'}));
+        const studioLink=el('a',{href:'#ledfxPanel',className:'text-link',textContent:'Open integrated LedFx studio ↓'});ledfxPanel.appendChild(studioLink);
+        body.appendChild(ledfxPanel);
+        if(cfg.ledfx_enabled){body.appendChild(el('p',{className:'panel-note',textContent:'Manage effects, scenes, and audio in the LedFx studio below.'}));return;}
         const rendererSel = el('select', { id: 'optRenderer' });
         Object.entries(RENDERERS).forEach(([v, label]) => {
             const o = el('option', { value: v, textContent: label });
@@ -501,9 +515,12 @@ function paintBar(id, value, gradient) {
 }
 
 function onConfigLoaded(cfg) {
+    if(document.getElementById('ledfxPanel'))document.getElementById('ledfxPanel').hidden=cfg.mode!=='music';
     buildPreview(cfg.led_count || 8);
     markActive(cfg.mode);
     renderOptions(cfg);
+    const localEffect=document.getElementById('optRenderer');
+    if(localEffect)localEffect.disabled=!!cfg.ledfx_enabled;
 }
 
 function onModeChanged(mode) {
@@ -514,19 +531,24 @@ function onModeChanged(mode) {
 function onStatusUpdate(data) {
     if (!data) return;
     const cfg = data.config || {};
+    if(document.getElementById('ledfxPanel'))document.getElementById('ledfxPanel').hidden=cfg.mode!=='music';
     const count = cfg.led_count || 8;
     const stats = data.stats || {};
 
     buildPreview(count);
     markActive(cfg.mode);
     renderOptions(cfg);
+    const ledfxStatus=document.getElementById('ledfxMusicStatus');
+    if(ledfxStatus)ledfxStatus.textContent=data.ledfx?.error || (data.ledfx?.active?'LedFx is ON — using Windows music.':cfg.ledfx_enabled?'Starting LedFx…':'LedFx is off.');
+    const localEffect=document.getElementById('optRenderer');
+    if(localEffect)localEffect.disabled=!!cfg.ledfx_enabled;
 
     document.getElementById('stDevice').textContent =
         data.device_online === null ? 'Checking…'
             : (data.device_online ? 'Online' : 'Offline');
     document.getElementById('stMode').textContent = MODE_LABELS[cfg.mode] || cfg.mode;
     document.getElementById('stFps').textContent =
-        `${(data.frame_stats?.fps || 0).toFixed(1)} fps`;
+        data.ledfx?.active ? 'LedFx' : `${(data.frame_stats?.fps || 0).toFixed(1)} fps`;
 
     // Live CPU / RAM / GPU
     const cpu = stats.cpu ?? 0;
@@ -572,6 +594,8 @@ function onStatusUpdate(data) {
     });
 
     // Output preview
+    const preview=document.getElementById('ledPreview');
+    if(preview){preview.hidden=!!data.ledfx?.active;preview.style.display=data.ledfx?.active?'none':'';}
     if (data.preview_colors?.length) {
         paintPreview(data.preview_colors);
     } else {
@@ -589,4 +613,6 @@ document.querySelectorAll('.mode-card').forEach(card => {
     });
 });
 </script>
+<script src="{{ url_for('static',filename='ledfx-palettes.js') }}"></script>
+<script src="{{ url_for('static',filename='ledfx.js') }}"></script>
 {% endblock %}

@@ -17,6 +17,7 @@
   "perf_dim_with_load": false,
 
   "music_renderer": "spectrum",
+  "ledfx_enabled": false,
   "music_color_palette": "default",
   "music_color_from": [0, 120, 255],
   "music_color_to": [255, 40, 80],
@@ -24,6 +25,16 @@
   "music_device_id": null,
   "music_fps": 60,
   "music_sensitivity": 1.6,
+  "music_bass_sensitivity": 1.0,
+  "music_mid_sensitivity": 1.0,
+  "music_treble_sensitivity": 1.0,
+  "music_reaction_speed": 0.55,
+
+  "audio_output_roles": {"speaker": null, "amplifier": null},
+  "audio_master_volume": 50,
+  "audio_dsp_profiles": {},
+  "audio_routing_mode": "legacy",
+  "audio_route_controls": {},
 
   "screen_mode": "dominant",
   "screen_monitor": 1,

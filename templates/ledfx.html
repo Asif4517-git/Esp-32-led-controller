@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% set active = 'ledfx' %}
+{% block title %}ESP 32 RGB Controller — LedFx studio{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{{ url_for('static',filename='ledfx.css') }}">{% endblock %}
+{% block content %}{% include '_ledfx_panel.html' %}{% endblock %}
+{% block scripts %}<script src="{{ url_for('static',filename='ledfx-palettes.js') }}"></script><script src="{{ url_for('static',filename='ledfx.js') }}"></script>{% endblock %}

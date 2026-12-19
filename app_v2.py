@@ -28,12 +28,32 @@ import os
 import sys
 import threading
 import time
+import copy
+from pathlib import Path
 
 import requests
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, g
 
 from audio_analysis import AudioAnalyzer
-from audio_capture import AudioCapture
+from audio_capture import AudioCapture, list_audio_devices
+from audio_monitor import SoundMonitor
+from audio_dsp import EqualizerAPOController, EQ_PRESETS, clean_profile
+# Core Audio must initialize COM before PortAudio/sounddevice is imported by
+# audio_router; otherwise Windows can lock this process into an incompatible
+# apartment and endpoint control becomes unavailable.
+from windows_audio import (
+    WindowsAudioController,
+    WindowsMasterVolumeMonitor,
+    AudioControlError,
+    APP_VOLUME_CONTEXT,
+)
+from audio_router import DualOutputRouter, default_route_control
+from audio_recovery import RoutingRecovery
+from audio_idle import IdleOutputMute
+from ledfx_bridge import LedFxBridge
+from ledfx_panel import LedFxPanel, PanelError, local_host
+from urllib.parse import urlsplit
+from windows_startup import startup_status, set_startup
 from music_renderers import create_renderer
 from screen_capture import ScreenCapture
 from system_monitor import get_all_stats
@@ -60,6 +80,20 @@ if _log_path:
 
 app = Flask(__name__)
 
+
+@app.before_request
+def serialize_sound_mutations():
+    if request.method == "POST" and request.path.startswith("/api/sound/"):
+        audio_routing_lock.acquire()
+        g.sound_mutation_locked = True
+
+
+@app.teardown_request
+def release_sound_mutation(_error):
+    if getattr(g, "sound_mutation_locked", False):
+        g.sound_mutation_locked = False
+        audio_routing_lock.release()
+
 # ============================================================================
 # GLOBAL STATE
 # ============================================================================
@@ -72,6 +106,51 @@ audio_capture: AudioCapture = None
 audio_analyzer: AudioAnalyzer = None
 music_renderer = None
 screen_capture: ScreenCapture = None
+
+# Windows audio endpoint control and real Equalizer APO DSP. These services are
+# independent from WLED: audio controls stay usable even when the strip is off.
+windows_audio = WindowsAudioController()
+equalizer_apo = EqualizerAPOController()
+sound_monitor = SoundMonitor()
+audio_router = DualOutputRouter()
+router_analyzer = AudioAnalyzer(sample_rate=48000, num_bands=8)
+router_analysis_lock = threading.Lock()
+audio_routing_lock = threading.RLock()
+config_lock = threading.RLock()
+BASE_DIR = Path(__file__).resolve().parent
+idle_output_mute = IdleOutputMute(windows_audio, audio_router)
+ledfx_bridge = LedFxBridge(BASE_DIR)
+ledfx_panel = LedFxPanel(BASE_DIR)
+routing_recovery = RoutingRecovery(BASE_DIR / "audio_routing_recovery.json", windows_audio, equalizer_apo)
+routing_warning = None
+router_retry_at = 0.0
+router_retry_delay = 3.0
+owns_audio_session = False
+_master_save_timer: threading.Timer = None
+_master_save_lock = threading.Lock()
+
+
+def _schedule_config_save():
+    global _master_save_timer
+    with _master_save_lock:
+        if _master_save_timer is not None:
+            _master_save_timer.cancel()
+        _master_save_timer = threading.Timer(0.35, save_config)
+        _master_save_timer.daemon = True
+        _master_save_timer.start()
+
+
+def _on_windows_master_change(scalar: float, muted: bool, gain: float, external: bool):
+    volume = round(max(0.0, min(100.0, float(scalar) * 100.0)), 1)
+    audio_router.set_master(volume, bool(muted), gain=gain)
+    if config:
+        config["audio_master_volume"] = volume
+        config["audio_master_mute"] = bool(muted)
+        if external:
+            _schedule_config_save()
+
+
+master_volume_monitor = WindowsMasterVolumeMonitor(_on_windows_master_change)
 
 # Threading
 control_thread: threading.Thread = None
@@ -433,6 +512,9 @@ DEFAULT_CONFIG = {
 
     # Music
     "music_renderer": "spectrum",
+    "ledfx_enabled": False,
+    "ledfx_panel_host": "",
+    "ledfx_panel_managed": False,
     "music_color_palette": "default",
     "music_color_from": [0, 120, 255],
     "music_color_to": [255, 40, 80],
@@ -440,6 +522,21 @@ DEFAULT_CONFIG = {
     "music_device_id": None,
     "music_fps": 60,
     "music_sensitivity": 1.6,
+    "music_bass_sensitivity": 1.0,
+    "music_mid_sensitivity": 1.0,
+    "music_treble_sensitivity": 1.0,
+    "music_reaction_speed": 0.55,
+
+    # Sound Settings. Endpoint IDs are auto-detected and persisted after the
+    # first successful scan. DSP profiles are keyed by endpoint ID.
+    "audio_output_roles": {"speaker": None, "amplifier": None},
+    "audio_master_volume": 50,
+    "audio_master_mute": False,
+    "audio_dsp_profiles": {},
+    # legacy = Windows routes one endpoint (and may use Stereo Mix Listen).
+    # dual/amplifier = VB-Cable capture plus in-app per-output DSP.
+    "audio_routing_mode": "legacy",
+    "audio_route_controls": {},
 
     # Screen
     "screen_mode": "dominant",
@@ -462,27 +559,286 @@ DEFAULT_CONFIG = {
 def load_config():
     global config
     try:
-        with open("config.json", "r") as f:
+        with open(BASE_DIR / "config.json", "r") as f:
             loaded = json.load(f)
     except Exception:
         loaded = {}
 
-    config = dict(DEFAULT_CONFIG)
+    config = copy.deepcopy(DEFAULT_CONFIG)
     config.update(loaded or {})
 
     # Older config files may miss newer keys
     for key, value in DEFAULT_CONFIG.items():
         config.setdefault(key, value)
 
+    # Copy nested defaults instead of retaining shared mutable dictionaries.
+    roles = config.get("audio_output_roles")
+    if not isinstance(roles, dict):
+        roles = {}
+    config["audio_output_roles"] = {
+        "speaker": roles.get("speaker"),
+        "amplifier": roles.get("amplifier"),
+    }
+    if not isinstance(config.get("audio_dsp_profiles"), dict):
+        config["audio_dsp_profiles"] = {}
+    if config.get("audio_routing_mode") not in ("legacy", "dual", "amplifier"):
+        config["audio_routing_mode"] = "legacy"
+    if not isinstance(config.get("audio_route_controls"), dict):
+        config["audio_route_controls"] = {}
+
     save_config()
 
 
 def save_config():
     try:
-        with open("config.json", "w") as f:
-            json.dump(config, f, indent=2)
+        with config_lock:
+            equalizer_apo._atomic_write(BASE_DIR / "config.json", json.dumps(config, indent=2))
     except Exception as e:
         logging.warning(f"Could not write config.json: {e}")
+
+
+def _output_names() -> dict:
+    return {d["id"]: d["name"] for d in windows_audio.list_outputs().get("devices", [])}
+
+
+def _route_controls_for_roles(roles: dict) -> dict:
+    controls = config.setdefault("audio_route_controls", {})
+    for endpoint_id in (roles.get("speaker"), roles.get("amplifier")):
+        if endpoint_id and endpoint_id not in controls:
+            controls[endpoint_id] = default_route_control()
+    return controls
+
+
+def recover_audio_safety(reason: str):
+    """Restore a failed session and keep Windows audible while a sink is missing."""
+    global routing_warning, owns_audio_session
+    with audio_routing_lock:
+        idle_output_mute.stop()
+        audio_router.stop()
+        errors = routing_recovery.restore() if owns_audio_session or routing_recovery.load() else []
+        owns_audio_session = bool(errors)
+        state = windows_audio.list_outputs()
+        devices = state.get("devices", [])
+        default = next((d for d in devices if d.get("is_default")), {})
+        roles = config.get("audio_output_roles", {})
+        fallback = next((d for endpoint in (roles.get("speaker"), roles.get("amplifier"))
+                         for d in devices if d["id"] == endpoint and d.get("active")
+                         and "cable" not in d["name"].lower()), None)
+        routing_warning = reason + " " + ("Recovery needs attention: " + "; ".join(errors) if errors else "Saved Windows audio state restored.")
+        if fallback and "cable" in default.get("name", "").lower():
+            config["audio_safety_default_restore"] = {"original_id": default["id"],
+                "fallback_id": fallback["id"], "default_roles": windows_audio.default_roles()}
+            save_config()
+            windows_audio.set_default(fallback["id"])
+            routing_warning += f" Safety output: {fallback['name']}. The saved direct mode retries automatically when its endpoints return."
+
+
+def apply_audio_routing(mode: str) -> dict:
+    """Disable the legacy mirror before opening streams, commit or roll back."""
+    global routing_warning, router_retry_at, router_retry_delay, owns_audio_session
+    mode = str(mode or "legacy").lower()
+    if mode not in ("legacy", "dual", "amplifier"):
+        raise ValueError("Unknown routing mode")
+    with audio_routing_lock:
+        previous_mode = config.get("audio_routing_mode", "legacy")
+        if mode == "legacy":
+            idle_output_mute.stop()
+            master_volume_monitor.stop()
+            audio_router.set_master(100.0, False, gain=1.0)
+            audio_router.stop()
+            audio_router.mode = "legacy"
+            config.pop("audio_safety_default_restore", None)
+            errors = routing_recovery.restore()
+            owns_audio_session = bool(errors)
+            if errors:
+                raise AudioControlError("; ".join(errors))
+            # Explicit Legacy selection must have a playable Windows path.
+            state = windows_audio.list_outputs()
+            default = next((d for d in state.get("devices", []) if d.get("is_default")), {})
+            if "cable" in default.get("name", "").lower():
+                speaker = config.get("audio_output_roles", {}).get("speaker")
+                if speaker:
+                    windows_audio.set_default(speaker)
+                    routing_warning = "Legacy selected: Windows default changed to Speakers. Stereo Mix Listen restored to its saved state; mirroring may need manual setup."
+            config["audio_routing_mode"] = "legacy"
+            # Restore saved APO processing only in Legacy mode. Direct modes
+            # own the DSP chain and must not be processed a second time.
+            equalizer_apo.apply(config.get("audio_dsp_profiles", {}), _output_names())
+            save_config()
+            return audio_router.status()
+
+        inventory = audio_router.devices(refresh=not audio_router.running)
+        if not inventory.get("vb_cable_installed"):
+            raise AudioControlError(
+                (str(inventory.get("error")) + ". " if inventory.get("error") else "") +
+                "VB-Cable is required. Install its free x64 driver, restart Windows, "
+                "then set CABLE Input as the default Windows output."
+            )
+        roles = windows_audio.detect_roles(config.get("audio_output_roles"))
+        required = ["amplifier"] if mode == "amplifier" else ["speaker", "amplifier"]
+        if any(not roles.get(role) for role in required):
+            raise AudioControlError("Select every physical output required by this routing mode.")
+        names = _output_names()
+        ids = [roles[role] for role in required]
+        if len(set(ids)) != len(ids) or any("cable" in names.get(i, "").lower() for i in ids):
+            raise AudioControlError("Choose distinct physical outputs; a cable endpoint would create a feedback loop.")
+        if any(i not in names for i in ids):
+            raise AudioControlError("A saved physical endpoint is disconnected. Reconnect it or explicitly select its replacement.")
+        current = windows_audio.list_outputs()
+        safety = config.get("audio_safety_default_restore") or {}
+        owns_fallback = safety and current.get("default_id") == safety.get("fallback_id")
+        if current.get("default_id") != inventory.get("cable_render", {}).get("id") and not owns_fallback:
+            raise AudioControlError("CABLE Input is not the Windows default output. Use the explicit Set CABLE Input default button, then apply routing.")
+        controls = _route_controls_for_roles(roles)
+        routing_recovery.prepare(ids)
+        owns_audio_session = True
+        try:
+            idle_output_mute.stop()
+            audio_router.stop()
+            listen = windows_audio.stereo_mix_listen(False)
+            if listen.get("error"):
+                raise AudioControlError(listen["error"])
+            # Only bypass this controller's include; unrelated APO settings
+            # stay intact and are reported as additional processing.
+            if equalizer_apo.config_dir():
+                bypass_profiles = {endpoint_id: dict(profile, enabled=False)
+                                   for endpoint_id, profile in config.get("audio_dsp_profiles", {}).items()}
+                bypass = equalizer_apo.apply(bypass_profiles, names)
+                if not bypass.get("success"):
+                    raise AudioControlError(bypass.get("error", "Cannot bypass the managed APO include"))
+            cable_id = (inventory.get("cable_render") or {}).get("id")
+            if cable_id:
+                try:
+                    gain_state = windows_audio.endpoint_gain_state(cable_id)
+                    if isinstance(gain_state, dict) and "gain" in gain_state:
+                        audio_router.set_master(gain_state["volume"], gain_state["mute"], gain=gain_state["gain"])
+                        config["audio_master_volume"] = gain_state["volume"]
+                        config["audio_master_mute"] = gain_state["mute"]
+                except Exception:
+                    pass
+            result = audio_router.start(mode, roles, names,
+                                       config.get("audio_dsp_profiles", {}), controls)
+            if not result.get("running"):
+                raise AudioControlError(result.get("error") or "The direct audio router could not start.")
+            windows_audio.reserve_router_endpoints(ids)
+            idle_output_mute.start(ids)
+            if cable_id:
+                master_volume_monitor.start(cable_id)
+            if owns_fallback:
+                if safety.get("default_roles"):
+                    windows_audio.restore_defaults(safety["default_roles"])
+                else:
+                    windows_audio.set_default(inventory["cable_render"]["id"])
+                config.pop("audio_safety_default_restore", None)
+        except Exception as exc:
+            idle_output_mute.stop()
+            master_volume_monitor.stop()
+            audio_router.stop()
+            errors = routing_recovery.restore()
+            routing_warning = "Startup rolled back. " + ("; ".join(errors) if errors else "Previous endpoint levels, APO files and Stereo Mix Listen restored.")
+            # Recover a previously running direct path before using safety output.
+            restored = False
+            if previous_mode != "legacy" and previous_mode != mode:
+                try:
+                    restored = bool(apply_audio_routing(previous_mode).get("running"))
+                except Exception:
+                    pass
+            if not restored:
+                speaker = roles.get("speaker")
+                if speaker in names:
+                    config["audio_safety_default_restore"] = {"original_id": inventory["cable_render"]["id"], "fallback_id": speaker,
+                                                              "default_roles": windows_audio.default_roles()}
+                    windows_audio.set_default(speaker)
+                    routing_warning += " Safety fallback selected Speakers as Windows default. Set CABLE Input default to retry."
+                    save_config()
+            router_retry_at = time.monotonic() + 30
+            raise AudioControlError(str(exc) + " " + routing_warning) from exc
+        config["audio_output_roles"] = roles
+        config["audio_routing_mode"] = mode
+        save_config()
+        routing_warning = None
+        router_retry_delay = 3.0
+        result["stereo_mix_listen"] = listen
+        return result
+
+
+def router_watchdog():
+    """Restart direct routing after transient device unplug/reconnect."""
+    global router_retry_at, router_retry_delay, routing_warning
+    while not stop_event.is_set():
+        mode = config.get("audio_routing_mode", "legacy")
+        router_state = audio_router.status()
+        if mode != "legacy" and not audio_router.starting and not router_state.get("running"):
+            now = time.monotonic()
+            detail = audio_router.error_detail or {}
+            if now >= router_retry_at and detail.get("retryable", True):
+                router_retry_at = now + router_retry_delay
+                try:
+                    # Never race a user-initiated startup or mode transition.
+                    if audio_routing_lock.acquire(blocking=False):
+                        try:
+                            if config.get("audio_routing_mode") != mode:
+                                continue
+                            audio_router.restarts += 1
+                            apply_audio_routing(mode)
+                        finally:
+                            audio_routing_lock.release()
+                except Exception as exc:
+                    original = audio_router.error
+                    try:
+                        recover_audio_safety(str(exc))
+                    except Exception as recovery_exc:
+                        routing_warning = f"Audio recovery failed: {recovery_exc}"
+                        logging.exception(routing_warning)
+                    audio_router.error = original or str(exc)
+                    router_retry_delay = min(60, router_retry_delay * 2)
+                    router_retry_at = time.monotonic() + router_retry_delay
+        elif mode == "dual" and not audio_router.starting and router_state.get("degraded"):
+            # Keep the surviving output playing while polling Core Audio for the
+            # invalidated/disconnected output to become active again.
+            now = time.monotonic()
+            outputs = router_state.get("outputs") or {}
+            roles = config.get("audio_output_roles") or {}
+            missing_ids = [roles.get(role) for role, info in outputs.items() if info.get("error") and roles.get(role)]
+            if missing_ids and now >= router_retry_at:
+                ready = True
+                for eid in missing_ids:
+                    try:
+                        if not windows_audio.get_device(eid).get("active"):
+                            ready = False
+                            break
+                    except Exception:
+                        ready = False
+                        break
+                if ready and audio_routing_lock.acquire(blocking=False):
+                    try:
+                        router_retry_at = now + 3.0
+                        if config.get("audio_routing_mode") == "dual":
+                            audio_router.restarts += 1
+                            apply_audio_routing("dual")
+                    except Exception as exc:
+                        logging.warning("Degraded dual router recovery attempt deferred: %s", exc)
+                        router_retry_at = time.monotonic() + 5.0
+                    finally:
+                        audio_routing_lock.release()
+        stop_event.wait(1.0)
+
+
+def router_analysis_status() -> dict:
+    samples = audio_router.read(2048)
+    if samples is None or len(samples) < 2048:
+        return SoundMonitor._empty()
+    with router_analysis_lock:
+        result = router_analyzer.analyze(samples)
+    return {
+        "bands": [round(float(x), 4) for x in result["bands"]],
+        "bass": round(float(result["bass"]), 4),
+        "mid": round(float(result["mid"]), 4),
+        "treble": round(float(result["treble"]), 4),
+        "vu_level": round(float(result["vu_level"]), 4),
+        "beat": bool(result["beat_detected"]),
+        "beat_strength": round(float(result.get("beat_strength", 0)), 4),
+    }
 
 
 # ============================================================================
@@ -794,6 +1150,65 @@ def control_loop():
             active = power_on and mode != "off"
             led_count = int(config.get("led_count", 8) or 8)
 
+            use_ledfx = active and mode == "music" and config.get("ledfx_enabled", False)
+            panel_host = config.get("ledfx_panel_host") if use_ledfx else None
+            if ledfx_panel.host and ledfx_panel.host != panel_host:
+                stop_panel_owner()
+                last_mode = None
+            if panel_host:
+                if ledfx_panel.host != panel_host:
+                    stop_workers()
+                    if ledfx_bridge.active and ledfx_bridge.url != panel_host:
+                        ledfx_bridge.disable()
+                    if ddp is not None:
+                        ddp.release()
+                    ledfx_panel.host = panel_host
+                    ledfx_panel.ip = DDPController._clean_ip(config.get("esp32_ip"))
+                try:
+                    if config.get("ledfx_panel_managed") and not ledfx_bridge.active:
+                        ledfx_bridge.start()
+                        ledfx_bridge.active = True
+                    ledfx_panel.check(panel_host)
+                except Exception as exc:
+                    ledfx_panel.error = str(exc)
+                loop_state.update(mode="music",last_tick=time.time(),owner="ledfx",ledfx_host=panel_host)
+                frame_stats["fps"] = 0
+                if audio_router.running:
+                    last_analysis = router_analysis_status()
+                last_mode = None
+                stop_event.wait(.1)
+                continue
+            if use_ledfx:
+                try:
+                    target = (DDPController._clean_ip(config.get("esp32_ip")), led_count)
+                    if ledfx_bridge.active and ledfx_bridge.target != target:
+                        ledfx_bridge.disable()
+                    if not ledfx_bridge.active:
+                        stop_workers()
+                        if ddp is not None:
+                            ddp.release()
+                        ledfx_bridge.enable(*target)
+                        wled_power(True)
+                    ledfx_bridge.check()
+                    if audio_router.running:
+                        last_analysis = router_analysis_status()
+                    frame_stats["fps"] = 0
+                    loop_state.update(mode="music", last_tick=time.time(), owner="ledfx")
+                    last_mode = None
+                    stop_event.wait(.1)
+                    continue
+                except Exception as exc:
+                    ledfx_bridge.disable()
+                    ledfx_bridge.error = str(exc)
+                    config["ledfx_enabled"] = False
+                    save_config()
+                    last_error = f"LedFx stopped: {exc}. Controller music effects restored."
+                    logging.exception(last_error)
+            elif ledfx_bridge.active:
+                ledfx_bridge.disable()
+                last_mode = None
+            loop_state["owner"] = "controller"
+
             loop_state["mode"] = mode
             loop_state["ticks"] = loop_state.get("ticks", 0) + 1
             loop_state["last_tick"] = time.time()
@@ -938,7 +1353,9 @@ def control_loop():
 
             # ==================================================== MUSIC
             elif mode == "music":
-                if audio_capture is None or not audio_capture.is_running:
+                direct_audio = (config.get("audio_routing_mode") != "legacy"
+                                and audio_router.status().get("running"))
+                if not direct_audio and (audio_capture is None or not audio_capture.is_running):
                     audio_capture = AudioCapture(
                         source=config.get("music_source", "system"),
                         device_id=config.get("music_device_id"),
@@ -947,12 +1364,19 @@ def control_loop():
                         last_error = audio_capture.last_error
                         time.sleep(1.0)
                         continue
+                elif direct_audio and audio_capture is not None:
+                    audio_capture.stop()
+                    audio_capture = None
 
-                if audio_analyzer is None:
-                    audio_analyzer = AudioAnalyzer(num_bands=8)
+                if audio_analyzer is None or getattr(audio_analyzer, "sample_rate", None) != (48000 if direct_audio else 44100):
+                    audio_analyzer = AudioAnalyzer(sample_rate=48000 if direct_audio else 44100, num_bands=8)
                 try:
                     audio_analyzer.beat_threshold = float(
                         config.get("music_sensitivity", 1.6) or 1.6)
+                    reaction = max(0.05, min(1.0, float(
+                        config.get("music_reaction_speed", 0.55) or 0.55)))
+                    audio_analyzer.attack = reaction
+                    audio_analyzer.release = max(0.04, reaction * 0.5)
                 except Exception:
                     pass
 
@@ -987,10 +1411,28 @@ def control_loop():
                     music_renderer = renderer
 
                 capture = audio_capture
-                samples = capture.read(2048) if capture is not None else None
+                samples = audio_router.read(2048) if direct_audio else (
+                    capture.read(2048) if capture is not None else None)
                 if samples is not None:
                     analysis = audio_analyzer.analyze(samples)
+                    # Lighting-only sensitivities: these shape WLED response
+                    # without touching or reprocessing the Windows audio path.
+                    bass_gain = max(0.0, min(3.0, float(
+                        config.get("music_bass_sensitivity", 1.0))))
+                    mid_gain = max(0.0, min(3.0, float(
+                        config.get("music_mid_sensitivity", 1.0))))
+                    treble_gain = max(0.0, min(3.0, float(
+                        config.get("music_treble_sensitivity", 1.0))))
+                    analysis["bass"] = min(1.0, analysis["bass"] * bass_gain)
+                    analysis["mid"] = min(1.0, analysis["mid"] * mid_gain)
+                    analysis["treble"] = min(1.0, analysis["treble"] * treble_gain)
+                    bands = list(analysis.get("bands") or [])
+                    for i in range(len(bands)):
+                        gain = bass_gain if i < 2 else (mid_gain if i < 5 else treble_gain)
+                        bands[i] = min(1.0, bands[i] * gain)
+                    analysis["bands"] = bands
                     last_analysis = {
+                        "bands": [round(float(x), 3) for x in bands],
                         "bass": round(float(analysis["bass"]), 3),
                         "mid": round(float(analysis["mid"]), 3),
                         "treble": round(float(analysis["treble"]), 3),
@@ -1235,6 +1677,10 @@ def custom_page():
     return render_template("custom.html", active="custom")
 
 
+@app.route("/sound")
+def sound_page():
+    return render_template("sound.html", active="sound")
+
 @app.route("/settings")
 def settings_page():
     return render_template("settings.html", active="settings")
@@ -1243,7 +1689,7 @@ def settings_page():
 @app.route("/api/config", methods=["GET", "POST"])
 def api_config():
     global config, _last_custom_payload, _last_power_sync
-    global music_renderer, screen_capture
+    global music_renderer, screen_capture, audio_capture
 
     if request.method == "POST":
         data = request.json or {}
@@ -1270,6 +1716,13 @@ def api_config():
         if "esp32_ip" in data and data["esp32_ip"] != config.get("esp32_ip"):
             _last_power_sync = None
             _last_custom_payload = None
+        if "music_device_id" in data and data["music_device_id"] != config.get("music_device_id"):
+            if audio_capture is not None:
+                try:
+                    audio_capture.stop()
+                except Exception:
+                    pass
+                audio_capture = None
 
         config.update(data)
 
@@ -1284,6 +1737,88 @@ def api_config():
         return jsonify({"success": True, "config": config})
 
     return jsonify(config)
+
+
+@app.route("/api/ledfx", methods=["GET", "POST"])
+def api_ledfx():
+    if request.method == "POST":
+        value = (request.json or {}).get("enabled")
+        if not isinstance(value, bool):
+            return jsonify(success=False, error="Choose On or Off."), 400
+        if value and not ledfx_bridge.status()["installed"]:
+            return jsonify(success=False, error="LedFx needs setup. See docs/LEDFX.md."), 409
+        config["ledfx_enabled"] = value
+        config["ledfx_panel_host"] = ""
+        if value:
+            config["mode"] = "music"
+            config["power_on"] = True
+        save_config()
+    return jsonify(success=True, enabled=bool(config.get("ledfx_enabled")), **ledfx_lighting_status())
+
+
+def stop_panel_owner():
+    if ledfx_panel.host == ledfx_bridge.url and (ledfx_bridge.active or config.get("ledfx_panel_managed")):
+        ledfx_bridge.disable()
+        ledfx_panel.forget()
+    else:
+        ledfx_panel.release()
+
+
+def ledfx_lighting_status():
+    if ledfx_panel.host:
+        return dict(ledfx_bridge.status(),active=True,url=ledfx_panel.host,error=ledfx_panel.error,external=ledfx_panel.host!=ledfx_bridge.url)
+    return ledfx_bridge.status()
+
+
+@app.route("/ledfx")
+def ledfx_page():
+    return render_template("ledfx.html", active="ledfx")
+
+
+@app.route("/api/ledfx-panel/proxy", methods=["POST"])
+def api_ledfx_panel_proxy():
+    data = request.get_json(silent=True) or {}
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc != request.host:
+        return jsonify(error="Open this panel from the local controller website."), 403
+    try:
+        host = local_host(data.get("host"))
+        method, path = str(data.get("method", "GET")).upper(), str(data.get("path", ""))
+        body = data.get("data")
+        lighting_write = method != "GET" and (path.startswith("/api/virtuals") or
+            (path == "/api/config" and isinstance(body,dict) and "global_brightness" in body) or
+            (path == "/api/scenes" and method == "PUT" and (body or {}).get("action") in ("activate","deactivate")))
+        if lighting_write and (ledfx_panel.host != host or loop_state.get("owner") != "ledfx"):
+            raise PanelError("Choose Take control of lights before changing LedFx lighting.",409)
+        if method == "DELETE" and path == "/api/scenes":
+            ledfx_panel.backup_scene(host, (body or {}).get("id"))
+        result = ledfx_panel.call(host, method, path, body)
+        return jsonify(result)
+    except PanelError as exc:
+        return jsonify(error=str(exc)), exc.status
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.route("/api/ledfx-panel/claim", methods=["POST"])
+def api_ledfx_panel_claim():
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc != request.host:
+        return jsonify(error="Open the local controller website first."), 403
+    try:
+        host = local_host((request.get_json(silent=True) or {}).get("host"))
+        ledfx_panel.call(host,"GET","/api/info")
+        managed=host==ledfx_bridge.url and ledfx_bridge.active
+        config.update(ledfx_enabled=True,ledfx_panel_host=host,ledfx_panel_managed=managed,mode="music",power_on=True)
+        save_config()
+        deadline = time.monotonic()+8
+        while time.monotonic() < deadline:
+            if ledfx_panel.host == host and loop_state.get("ledfx_host") == host and loop_state.get("owner") == "ledfx":
+                return jsonify(success=True,host=host)
+            time.sleep(.04)
+        raise PanelError("Lighting handoff is still pending. Try the control again.",409)
+    except PanelError as exc:
+        return jsonify(error=str(exc)),exc.status
 
 
 @app.route("/api/power", methods=["POST"])
@@ -1303,6 +1838,10 @@ def api_power():
     led_count = int(config.get("led_count", 8) or 8)
     previous_mode = config.get("mode", "off")
     config["power_on"] = on
+
+    if not on:
+        stop_panel_owner()
+        ledfx_bridge.disable()
 
     if not on:
         config["last_mode"] = previous_mode
@@ -1375,7 +1914,432 @@ def api_stats():
         "audio": audio_capture.status() if audio_capture is not None else None,
         "screen": screen_capture.status() if screen_capture is not None else None,
         "ddp": ddp.stats() if ddp is not None else None,
+        "ledfx": ledfx_lighting_status(),
     })
+
+
+@app.route("/api/sound/status")
+def api_sound_status():
+    """Live Core Audio endpoints, router, DSP and capture choices."""
+    capture_id = request.args.get("capture_id") or None
+    router_status = audio_router.status()
+    if router_status.get("running"):
+        analysis = {"running": True, "device_name": "VB-Cable router input",
+                    "device_id": router_status.get("input"),
+                    "analysis": router_analysis_status(), "error": router_status.get("error")}
+    elif config.get("audio_routing_mode", "legacy") == "legacy":
+        sound_monitor.touch(capture_id)
+        analysis = sound_monitor.status()
+    else:
+        analysis = {"running": False, "analysis": SoundMonitor._empty(),
+                    "error": router_status.get("error") or "Router is waiting for its saved endpoints"}
+    outputs = windows_audio.list_outputs()
+    detected = windows_audio.detect_roles(config.get("audio_output_roles"))
+    routing_mode = config.get("audio_routing_mode", "legacy")
+    source_warning = None
+    default_warning = None
+    vb_cable = router_status.get("vb_cable") or {}
+    cable_id = (vb_cable.get("cable_render") or {}).get("id")
+    default_id = outputs.get("default_id")
+    default_dev = next((d for d in outputs.get("devices", []) if d["id"] == default_id), {})
+    default_is_cable = bool(cable_id and default_id == cable_id)
+    master_volume = config.get("audio_master_volume", 50)
+    master_mute = bool(config.get("audio_master_mute", False))
+    if routing_mode != "legacy":
+        if cable_id and not default_is_cable:
+            default_warning = (
+                f"Windows default output is '{default_dev.get('name', 'another device')}', not CABLE Input. "
+                "Taskbar and keyboard volume keys control the Windows default device; switch Windows default to CABLE Input."
+            )
+            source_warning = default_warning
+        cable = next((d for d in outputs.get("devices", []) if d["id"] == cable_id), None)
+        if cable and cable.get("volume") is not None:
+            master_volume = cable["volume"]
+            master_mute = bool(cable.get("mute", False))
+        elif router_status.get("running"):
+            master_volume = router_status.get("master_volume", master_volume)
+            master_mute = bool(router_status.get("master_mute", master_mute))
+        for role, endpoint_id in config.get("audio_output_roles", {}).items():
+            physical = next((d for d in outputs.get("devices", []) if d["id"] == endpoint_id), {})
+            if router_status.get("outputs", {}).get(role, {}).get("running") and (
+                    (physical.get("mute") and endpoint_id not in idle_output_mute.status()["muted_outputs"]) or physical.get("volume") != 100 or abs(physical.get("balance", 0)) > .1):
+                source_warning = f"Windows changed the {role} endpoint level, mute or balance. Apply routing again to reserve 100% and use the app faders."
+    dsp_status = ({
+        "installed": True, "active": router_status.get("running", False),
+        "writable": True, "setup_required": not vb_cable.get("vb_cable_installed", False),
+        "backend": "In-app 48 kHz DSP", "generated_file": None,
+        "supported": {"equalizer": True, "per_output_profiles": True,
+                      "preamp": True, "bass_treble": True, "delay": True,
+                      "mono": True, "clipping_protection": True,
+                      "loudness_normalization": False, "loudness_contour": True,
+                      "soft_limiter": True, "brickwall_limiter": False,
+                      "movement": True, "quiet_pauses": True},
+        "limitations": [], "last_error": router_status.get("error"),
+    } if routing_mode != "legacy" else dict(equalizer_apo.status(), backend="Equalizer APO (legacy routing)"))
+    return jsonify({
+        "outputs": outputs,
+        "roles": detected,
+        "master_volume": master_volume,
+        "master_mute": master_mute,
+        "master_gain": router_status.get("master_gain", 1.0),
+        "default_is_cable": default_is_cable,
+        "default_device_name": default_dev.get("name"),
+        "default_warning": default_warning,
+        "capture_devices": list_audio_devices(),
+        "dsp": dsp_status,
+        "dsp_metadata": equalizer_apo.metadata(),
+        "profiles": config.get("audio_dsp_profiles", {}),
+        "route_controls": config.get("audio_route_controls", {}),
+        "routing_mode": routing_mode,
+        "router": router_status,
+        "routing_warning": routing_warning or source_warning,
+        "apo": equalizer_apo.status(),
+        "verification": _audio_verification_status(),
+        "analysis": analysis,
+        "music_analysis": last_analysis,
+        "capture": audio_capture.status() if audio_capture is not None else None,
+        "stereo_mix_listen": windows_audio.stereo_mix_listen(),
+        "pause_mute": idle_output_mute.status(),
+    })
+
+
+@app.route("/api/sound/routing", methods=["POST"])
+def api_sound_routing():
+    mode = str((request.json or {}).get("mode") or "legacy").lower()
+    try:
+        result = apply_audio_routing(mode)
+        return jsonify({"success": True, "mode": config.get("audio_routing_mode"),
+                        "router": result,
+                        "stereo_mix_listen": windows_audio.stereo_mix_listen()})
+    except (ValueError, AudioControlError) as exc:
+        return jsonify({"success": False, "error": str(exc),
+                        "mode": config.get("audio_routing_mode", "legacy"),
+                        "router": audio_router.status()}), 409
+    except Exception as exc:
+        logging.exception("Could not change audio routing")
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/sound/dual-sound", methods=["POST"])
+def api_sound_dual_sound():
+    """One-click, reversible Windows default switch plus router transaction."""
+    global routing_warning
+    enabled = bool((request.json or {}).get("enabled"))
+    try:
+        if not enabled:
+            result = apply_audio_routing("legacy")
+            previous = config.get("audio_dual_previous_defaults")
+            if previous:
+                windows_audio.restore_defaults(previous)
+                config.pop("audio_dual_previous_defaults", None)
+                save_config()
+            return jsonify({"success": True, "enabled": False, "router": result})
+
+        inventory = audio_router.devices(refresh=not audio_router.running)
+        cable_id = (inventory.get("cable_render") or {}).get("id")
+        if not inventory.get("vb_cable_installed") or not cable_id:
+            raise AudioControlError("CABLE Input is unavailable. Connect VB-Cable, then try again.")
+        before = windows_audio.default_roles()
+        changed = any(device_id != cable_id for device_id in before.values())
+        if changed:
+            config["audio_dual_pending_defaults"] = {"roles": before, "mode": config.get("audio_routing_mode", "legacy")}
+            save_config()
+        try:
+            if changed:
+                windows_audio.set_default(cable_id)
+            result = apply_audio_routing("dual")
+        except Exception as exc:
+            if changed:
+                try:
+                    windows_audio.restore_defaults(before)
+                except Exception as restore_exc:
+                    raise AudioControlError(f"{exc} Windows default restore also failed: {restore_exc}") from exc
+                config.pop("audio_safety_default_restore", None)
+                config.pop("audio_dual_pending_defaults", None)
+                save_config()
+            raise
+        if changed:
+            config["audio_dual_previous_defaults"] = before
+            config.pop("audio_dual_pending_defaults", None)
+            save_config()
+        return jsonify({"success": True, "enabled": True, "router": result})
+    except Exception as exc:
+        logging.exception("One-click dual sound failed")
+        return jsonify({"success": False, "error": str(exc)}), 409
+
+@app.route("/api/sound/roles", methods=["POST"])
+def api_sound_roles():
+    data = request.json or {}
+    prior = dict(config.get("audio_output_roles", {}))
+    roles = dict(prior)
+    valid_ids = {d["id"] for d in windows_audio.list_outputs().get("devices", []) if d.get("active")}
+    for role in ("speaker", "amplifier"):
+        if role in data:
+            value = data.get(role)
+            if value is not None and value not in valid_ids:
+                return jsonify({"success": False, "error": f"Unknown {role} output"}), 400
+            roles[role] = value
+    if roles.get("speaker") == roles.get("amplifier") and roles.get("speaker"):
+        return jsonify({"success": False, "error": "Select two distinct physical outputs"}), 400
+    config["audio_output_roles"] = roles
+    if config.get("audio_routing_mode") != "legacy" and audio_router.status().get("running"):
+        try:
+            apply_audio_routing(config["audio_routing_mode"])
+        except Exception as exc:
+            config["audio_output_roles"] = prior
+            return jsonify({"success": False, "error": str(exc)}), 409
+    save_config()
+    return jsonify({"success": True, "roles": roles})
+
+
+@app.route("/api/sound/device", methods=["POST"])
+def api_sound_device():
+    """Apply a physical endpoint operation or a router-domain control."""
+    data = request.json or {}
+    device_id = data.get("device_id")
+    action = data.get("action")
+    routing_mode = config.get("audio_routing_mode", "legacy")
+    try:
+        valid_ids = {d["id"] for d in windows_audio.list_outputs().get("devices", [])}
+        if routing_mode != "legacy":
+            valid_ids.update(v for v in config.get("audio_output_roles", {}).values() if v)
+        if action not in ("volume", "mute", "gain_trim", "balance", "default"):
+            return jsonify({"success": False, "error": "Unknown audio action"}), 400
+        if device_id not in valid_ids:
+            return jsonify({"success": False, "error": "Unknown output endpoint ID"}), 400
+        if routing_mode != "legacy" and action in ("volume", "mute", "gain_trim", "balance"):
+            controls = config.setdefault("audio_route_controls", {})
+            control = dict(default_route_control())
+            control.update(controls.get(device_id, {}))
+            if action == "volume":
+                control["volume"] = max(0.0, min(100.0, float(data.get("value", 100))))
+            elif action == "mute":
+                control["mute"] = bool(data.get("value"))
+            elif action == "balance":
+                control["balance"] = max(-100.0, min(100.0, float(data.get("value", 0))))
+            else:
+                control["gain_trim_db"] = max(-18.0, min(18.0, float(data.get("value", 0))))
+            controls[device_id] = control
+            audio_router.update(config.get("audio_dsp_profiles", {}), controls,
+                                config.get("audio_output_roles", {}))
+            save_config()
+            return jsonify({"success": True, "control": control, "router": audio_router.status()})
+        if action == "volume":
+            result = windows_audio.set_volume(device_id, data.get("value"))
+        elif action == "mute":
+            result = windows_audio.set_mute(device_id, data.get("value"))
+        elif action == "balance":
+            result = windows_audio.set_balance(device_id, data.get("value"))
+        elif action == "default":
+            result = windows_audio.set_default(device_id)
+            config.pop("audio_safety_default_restore", None)
+            global audio_capture
+            if audio_capture is not None:
+                try:
+                    audio_capture.stop()
+                except Exception:
+                    pass
+                audio_capture = None
+        else:
+            return jsonify({"success": False, "error": "Unknown audio action"}), 400
+        # Legacy endpoint controls are persisted too; direct mode uses its
+        # separate digital controls and does not overwrite these snapshots.
+        if action != "default":
+            config.setdefault("audio_legacy_controls", {})[device_id] = {
+                "id": device_id, "volume": result.get("volume"), "mute": result.get("mute"),
+                "balance": result.get("balance", 0)}
+        save_config()
+        return jsonify({"success": True, "device": result})
+    except AudioControlError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 409
+    except Exception as exc:
+        logging.exception("Core Audio operation failed")
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/sound/master", methods=["POST"])
+def api_sound_master():
+    data = request.json or {}
+    has_value = "value" in data and data.get("value") is not None
+    has_mute = "mute" in data and data.get("mute") is not None
+    value = max(0.0, min(100.0, float(data.get("value", config.get("audio_master_volume", 50)))))
+    muted = bool(data.get("mute")) if has_mute else bool(config.get("audio_master_mute", False))
+    roles = config.get("audio_output_roles", {})
+    try:
+        if config.get("audio_routing_mode") != "legacy":
+            cable_id = ((audio_router.devices().get("cable_render") or {}).get("id"))
+            gain = None
+            if cable_id:
+                if has_mute:
+                    windows_audio.set_mute(cable_id, muted, event_context=APP_VOLUME_CONTEXT)
+                if has_value:
+                    windows_audio.set_volume(cable_id, value, event_context=APP_VOLUME_CONTEXT)
+                try:
+                    gain_state = windows_audio.endpoint_gain_state(cable_id)
+                    if isinstance(gain_state, dict) and "gain" in gain_state:
+                        value = gain_state["volume"]
+                        muted = gain_state["mute"]
+                        gain = gain_state["gain"]
+                except Exception:
+                    pass
+            audio_router.set_master(value, muted, gain=gain)
+            config["audio_master_volume"] = value
+            config["audio_master_mute"] = muted
+            save_config()
+            return jsonify({"success": True, "volume": value, "mute": muted,
+                            "gain": audio_router.master_gain, "router": audio_router.status()})
+        else:
+            result = windows_audio.set_master(
+                [roles.get("speaker"), roles.get("amplifier")], value)
+            if has_mute:
+                for eid in (roles.get("speaker"), roles.get("amplifier")):
+                    if eid:
+                        windows_audio.set_mute(eid, muted)
+        config["audio_master_volume"] = value
+        config["audio_master_mute"] = muted
+        save_config()
+        return jsonify(result)
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/sound/coupling-test", methods=["POST"])
+def api_sound_coupling_test():
+    """Move primary by 1% briefly, measure secondary, then restore."""
+    roles = config.get("audio_output_roles", {})
+    if not roles.get("speaker") or not roles.get("amplifier"):
+        return jsonify({"success": False, "error": "Select both outputs first"}), 400
+    try:
+        return jsonify(windows_audio.test_volume_coupling(
+            roles["speaker"], roles["amplifier"]))
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/sound/dsp", methods=["POST"])
+def api_sound_dsp():
+    """Persist a per-endpoint profile and apply it through Equalizer APO."""
+    data = request.json or {}
+    device_id = str(data.get("device_id") or "")
+    known_ids = set(_output_names())
+    if config.get("audio_routing_mode") != "legacy":
+        known_ids.update(v for v in config.get("audio_output_roles", {}).values() if v)
+    if not device_id or device_id not in known_ids:
+        return jsonify({"success": False, "error": "No output selected"}), 400
+    profiles = config.setdefault("audio_dsp_profiles", {})
+    try:
+        profile = clean_profile(data.get("profile"))
+    except (ValueError, TypeError) as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    profiles[device_id] = profile
+    save_config()
+    routing_mode = config.get("audio_routing_mode", "legacy")
+    if routing_mode != "legacy":
+        audio_router.update(profiles, config.get("audio_route_controls", {}),
+                            config.get("audio_output_roles", {}))
+        current_router = audio_router.status()
+        roles = config.get("audio_output_roles", {})
+        active = bool(current_router.get("running") and any(
+            endpoint == device_id and current_router.get("outputs", {}).get(role, {}).get("running")
+            for role, endpoint in roles.items()))
+        applied = {"installed": True, "active": active,
+                   "backend": "In-app 48 kHz DSP", "applied": active,
+                   "last_error": audio_router.status().get("error")}
+    else:
+        status = windows_audio.list_outputs()
+        names = {d["id"]: d["name"] for d in status.get("devices", [])}
+        applied = equalizer_apo.apply(profiles, names)
+    return jsonify({
+        "success": True,
+        "saved": True,
+        "applied": bool(applied.get("applied")),
+        "profile": profile,
+        "dsp": applied,
+    })
+
+
+@app.route("/api/sound/reset", methods=["POST"])
+def api_sound_reset():
+    data = request.json or {}
+    device_id = str(data.get("device_id") or "")
+    if not device_id:
+        return jsonify({"success": False, "error": "No output selected"}), 400
+    profile = equalizer_apo.reset_profile()
+    config.setdefault("audio_dsp_profiles", {})[device_id] = profile
+    config.setdefault("audio_route_controls", {})[device_id] = default_route_control()
+    save_config()
+    if config.get("audio_routing_mode") != "legacy":
+        audio_router.update(config["audio_dsp_profiles"], config.get("audio_route_controls", {}),
+                            config.get("audio_output_roles", {}))
+        applied = {"installed": True, "active": audio_router.status().get("running", False),
+                   "backend": "In-app 48 kHz DSP", "applied": audio_router.status().get("running", False)}
+    else:
+        names = {d["id"]: d["name"] for d in windows_audio.list_outputs().get("devices", [])}
+        applied = equalizer_apo.apply(config["audio_dsp_profiles"], names)
+    return jsonify({"success": True, "profile": profile, "dsp": applied})
+
+
+def _audio_verification_status():
+    path = BASE_DIR / "audio_verification.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"physical_measurement": "Not yet measured", "acoustic_noise": "Unverified"}
+
+
+@app.route("/api/sound/apo-restore", methods=["POST"])
+def api_sound_apo_restore():
+    if config.get("audio_routing_mode", "legacy") != "legacy":
+        return jsonify({"success": False, "error": "Select Legacy before restoring APO files to avoid double processing."}), 409
+    try:
+        return jsonify(equalizer_apo.restore(str((request.json or {}).get("backup", ""))))
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+
+
+@app.route("/api/sound/cable-default", methods=["POST"])
+def api_sound_cable_default():
+    try:
+        entry = audio_router.devices().get("cable_render")
+        if not entry:
+            raise AudioControlError("CABLE Input was not found")
+        previous = windows_audio.list_outputs().get("default_id")
+        previous_roles = windows_audio.default_roles()
+        result = windows_audio.set_default(entry["id"])
+        if previous != entry["id"]:
+            config["audio_previous_default"] = previous
+            config["audio_previous_default_roles"] = previous_roles
+        config.pop("audio_safety_default_restore", None)
+        save_config()
+        return jsonify({"success": True, "device": result, "previous_default": previous})
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 409
+
+
+@app.route("/api/sound/restore-default", methods=["POST"])
+def api_sound_restore_default():
+    previous = config.get("audio_previous_default")
+    if not previous:
+        return jsonify({"success": False, "error": "No previous default was saved by this controller"}), 400
+    try:
+        if config.get("audio_previous_default_roles"):
+            windows_audio.restore_defaults(config["audio_previous_default_roles"])
+        else:
+            windows_audio.set_default(previous)
+        return jsonify({"success": True})
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 409
+
+
+@app.route("/api/sound/startup", methods=["GET", "POST"])
+def api_sound_startup():
+    try:
+        if request.method == "POST":
+            result = set_startup(bool((request.json or {}).get("enabled")))
+            return jsonify(dict(result, success=True))
+        return jsonify(startup_status())
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 409
 
 
 @app.route("/api/device")
@@ -1483,7 +2447,7 @@ def api_last_page():
     """Remember which page the dashboard was on, so the URL can be restored."""
     if request.method == "POST":
         page = (request.json or {}).get("page")
-        if page in ("home", "custom", "settings"):
+        if page in ("home", "custom", "sound", "settings"):
             config["last_page"] = page
             save_config()
     return jsonify({"page": config.get("last_page", "home")})
@@ -1569,8 +2533,31 @@ def _shutdown():
     """Hand the strip back to WLED when the controller exits."""
     try:
         stop_event.set()
+        try:
+            stop_panel_owner()
+        except Exception:
+            logging.exception("Could not release external LedFx lighting")
+        ledfx_bridge.disable()
+        idle_output_mute.stop()
         if ddp is not None:
             ddp.release()
+        sound_monitor.stop()
+        master_volume_monitor.stop()
+        audio_router.stop()
+        if owns_audio_session:
+            errors = routing_recovery.restore()
+            if errors:
+                logging.error("Audio shutdown recovery: %s", errors)
+            state = windows_audio.list_outputs()
+            default = next((d for d in state.get("devices", []) if d.get("is_default")), {})
+            speaker = config.get("audio_output_roles", {}).get("speaker")
+            if speaker and "cable" in default.get("name", "").lower():
+                # The direct source becomes silent when this process exits.
+                # Record ownership, then leave a playable physical endpoint.
+                config["audio_safety_default_restore"] = {"original_id": default["id"], "fallback_id": speaker,
+                                                          "default_roles": windows_audio.default_roles()}
+                save_config()
+                windows_audio.set_default(speaker)
     except Exception:
         pass
 
@@ -1594,7 +2581,37 @@ if __name__ == "__main__":
 
     load_config()
     apply_launch_options()
+    # Complete a crash-interrupted transaction before creating a new session.
+    recovery_errors = routing_recovery.restore()
+    pending_defaults = config.get("audio_dual_pending_defaults")
+    if pending_defaults:
+        try:
+            windows_audio.restore_defaults(pending_defaults["roles"])
+            config["audio_routing_mode"] = pending_defaults.get("mode", "legacy")
+            config.pop("audio_dual_pending_defaults", None)
+            save_config()
+        except Exception as exc:
+            recovery_errors.append(f"Windows default restore: {exc}")
+    if recovery_errors:
+        routing_warning = "Previous audio recovery needs attention: " + "; ".join(recovery_errors)
+        logging.error(routing_warning)
+    if config.get("audio_routing_mode") != "legacy":
+        try:
+            apply_audio_routing(config["audio_routing_mode"])
+        except Exception as exc:
+            audio_router.error = str(exc)
+            logging.warning("Direct audio routing is waiting for setup: %s", exc)
+            try:
+                recover_audio_safety(str(exc))
+            except Exception:
+                logging.exception("Could not establish a playable safety output")
+    else:
+        try:
+            windows_audio.restore_endpoints(config.get("audio_legacy_controls", {}).values())
+        except Exception as exc:
+            routing_warning = str(exc)
     start_control_thread()
+    threading.Thread(target=router_watchdog, daemon=True, name="audio-router-watchdog").start()
     threading.Thread(target=stats_sampler, daemon=True).start()
     threading.Thread(target=device_watchdog, daemon=True).start()
 

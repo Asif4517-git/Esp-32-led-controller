@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}ESP 32 RGB Controller{% endblock %}</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='v2.css') }}">
+    {% block styles %}{% endblock %}
 </head>
 <body>
     <div class="topbar">
@@ -16,6 +17,8 @@
         <nav class="nav">
             <a href="/" class="nav-link {% if active == 'home' %}active{% endif %}">Home</a>
             <a href="/custom" class="nav-link {% if active == 'custom' %}active{% endif %}">Custom</a>
+            <a href="/sound" class="nav-link {% if active == 'sound' %}active{% endif %}">Sound</a>
+            <a href="/ledfx" class="nav-link {% if active == 'ledfx' %}active{% endif %}">LedFx</a>
             <a href="/settings" class="nav-link {% if active == 'settings' %}active{% endif %}">Settings</a>
         </nav>
 

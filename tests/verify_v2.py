@@ -1,4 +1,6 @@
 """End-to-end verification for LED Studio v2."""
+import atexit
+import sys
 import json
 import time
 import urllib.request
@@ -45,17 +47,33 @@ results = []
 
 # ---------------------------------------------------------------- pages
 print("\n1. PAGES")
-for path in ("/", "/settings", "/custom"):
+for path in ("/", "/settings", "/custom", "/sound"):
     try:
         with urllib.request.urlopen(f"{BASE}{path}", timeout=8) as r:
             body = r.read().decode("utf-8", "ignore")
-        results.append(line(f"{path} loads", r.status == 200 and "LED Studio" in body))
+        expected = "Sound Settings" if path == "/sound" else "ESP 32 RGB Controller"
+        results.append(line(f"{path} loads", r.status == 200 and expected in body))
     except Exception as e:
         results.append(line(f"{path} loads", False, str(e)))
 
 # --------------------------------------------------------------- device
 print("\n2. DEVICE")
 cfg = get("/api/config")
+original_config = dict(cfg)
+restored = False
+
+def restore_original_config():
+    """Leave the user's lighting configuration exactly as the test found it."""
+    global restored
+    if restored:
+        return
+    try:
+        post("/api/config", original_config)
+        restored = True
+    except Exception as exc:
+        print(f"\nWARNING: could not restore the original configuration: {exc}")
+
+atexit.register(restore_original_config)
 ip = cfg["esp32_ip"]
 print(f"       configured IP: {ip}")
 try:
@@ -107,7 +125,11 @@ time.sleep(3)
 post("/api/config", {"mode": "music", "power_on": True})
 time.sleep(4)
 st = get("/api/stats")
-audio = st.get("audio", {})
+audio = st.get("audio") or {}
+router = get("/api/sound/status").get("router", {})
+if router.get("running"):
+    audio = {"running": True, "device_name": router.get("input"),
+             "blocks_captured": router.get("frames_captured", 0) // 480}
 results.append(line("audio capture running", audio.get("running", False),
                     audio.get("device_name", "")))
 if audio.get("running"):
@@ -158,10 +180,12 @@ results.append(line("power on restores last mode",
                     st.get("config", {}).get("mode") == "custom",
                     str(st.get("config", {}).get("mode"))))
 
-# --- final: leave in performance
-post("/api/config", {"mode": "performance"})
+# --- final: restore the exact pre-test configuration
+restore_original_config()
+atexit.unregister(restore_original_config)
 
 print("\n" + "=" * 68)
 passed = sum(1 for r in results if r)
 print(f"RESULT: {passed}/{len(results)} checks passed")
 print("=" * 68)
+sys.exit(0 if passed == len(results) else 1)

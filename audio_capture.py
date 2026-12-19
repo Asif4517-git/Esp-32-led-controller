@@ -21,7 +21,26 @@ from typing import Dict, List, Optional
 import numpy as np
 
 try:
-    import soundcard as sc
+    # soundcard and pycaw share WASAPI/COM. Pick MTA consistently before either
+    # library initializes the importing thread.
+    import sys
+    sys.coinit_flags = 0
+    # soundcard 0.4.3 incorrectly rejects CoInitializeEx's S_FALSE (already
+    # initialized) result. Import on a fresh thread so import order with
+    # PortAudio/pycaw cannot make legacy loopback unavailable.
+    _sc_import = {}
+    def _load_soundcard():
+        try:
+            import soundcard
+            _sc_import["module"] = soundcard
+        except Exception as exc:
+            _sc_import["error"] = exc
+    _sc_thread = threading.Thread(target=_load_soundcard)
+    _sc_thread.start()
+    _sc_thread.join()
+    if "error" in _sc_import:
+        raise _sc_import["error"]
+    sc = _sc_import["module"]
     SOUNDCARD_AVAILABLE = True
     SOUNDCARD_IMPORT_ERROR = None
 except Exception as e:                                    # pragma: no cover
@@ -224,6 +243,22 @@ class AudioCapture:
 
     def _capture_loop(self, device):
         """Blocking capture loop, runs on its own thread."""
+        # WASAPI and soundcard use COM. Each Python worker thread needs its own
+        # apartment; otherwise loopback can fail with CO_E_NOTINITIALIZED.
+        com_initialized = False
+        comtypes_module = None
+        try:
+            import comtypes as comtypes_module
+            try:
+                comtypes_module.CoInitializeEx(0)
+                com_initialized = True
+            except OSError as exc:
+                # The thread already has a different COM apartment. It is
+                # usable, but this function did not acquire a reference.
+                if getattr(exc, "winerror", None) != -2147417850:
+                    raise
+        except Exception:
+            pass
         consecutive_errors = 0
         recorder = None
 
@@ -270,6 +305,11 @@ class AudioCapture:
                 except Exception:
                     pass
             self._running = False
+            if com_initialized and comtypes_module is not None:
+                try:
+                    comtypes_module.CoUninitialize()
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------ ring buffer
 

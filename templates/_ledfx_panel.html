@@ -1,0 +1,41 @@
+<section id="ledfxPanel" class="lf-panel" aria-labelledby="lfHeading">
+    <header class="lf-heading"><div><span class="lf-eyebrow">MUSIC · LIGHT · MOTION</span><h2 id="lfHeading">LedFx studio<span class="lf-heading-dot"></span></h2><p>Your music, across every light. Shape the effect here.</p></div><span class="lf-badge" id="lfConnection" role="status"><i></i>Not connected</span></header>
+    <div class="lf-connect panel">
+        <label class="lf-field" for="lfHost">LedFx address<input id="lfHost" type="url" value="http://127.0.0.1:8888" spellcheck="false" autocomplete="off"></label>
+        <button id="lfConnect" class="btn btn-primary">Connect</button><button id="lfManaged" class="btn">Use controller’s LedFx · 8889</button>
+        <p class="lf-help">Runs on this Windows PC. Your address is remembered in this browser. Controls connect through the controller’s local proxy.</p>
+    </div>
+    <div class="lf-notice" id="lfMessage" role="status">Connect to LedFx to load your lights, effects, and scenes.</div>
+    <div id="lfWorkspace" hidden>
+        <div class="lf-global panel">
+            <div><span class="lf-eyebrow">PLAYBACK</span><h3 id="lfServiceName">LedFx</h3><small id="lfUpdated">Live updates every 2 seconds</small></div>
+            <button class="btn btn-primary" id="lfPause">Pause all lights</button>
+            <label class="lf-field lf-global-volume" for="lfBrightness">Global brightness <output id="lfBrightnessValue">100%</output><input type="range" id="lfBrightness" min="0" max="1" step="0.01" value="1"></label>
+            <button class="btn" id="lfClaim">Take control of lights</button><button class="btn" id="lfReturn">Use controller effects</button>
+        </div>
+        <div class="lf-tabs" role="tablist" aria-label="LedFx controls">
+            <button class="active" role="tab" aria-selected="true" aria-controls="lf-lights" data-lf-tab="lights">Lights & effects <span id="lfCount">0</span></button>
+            <button role="tab" aria-selected="false" aria-controls="lf-scenes" data-lf-tab="scenes">Scenes</button>
+            <button role="tab" aria-selected="false" aria-controls="lf-audio" data-lf-tab="audio">Audio input</button>
+        </div>
+        <div id="lf-lights" class="lf-tab-view" role="tabpanel">
+            <div class="lf-studio-grid"><aside><div class="lf-section-label">YOUR OUTPUTS</div><div id="lfVirtuals" class="lf-virtual-list"></div><details class="lf-devices panel"><summary>Connected devices</summary><div id="lfDevices"></div></details></aside>
+                <section class="lf-editor panel"><div class="lf-editor-header"><div><span class="lf-eyebrow">EFFECT WORKSPACE</span><h3 id="lfEditingName">Select a light</h3><p id="lfEditingNote">Choose an output to edit its effect.</p></div><span class="lf-save-state" id="lfSaveState" aria-live="polite">Ready</span></div>
+                    <label class="lf-field">Effect<select id="lfEffect"></select></label><div id="lfEffectChips" class="lf-effect-chips"></div>
+                    <div class="lf-preset-row"><label class="lf-field">Preset<select id="lfPreset"><option value="">Choose a preset</option></select></label><button class="btn" id="lfResetEffect">Reset effect</button></div>
+                    <section class="lf-palette-panel" aria-label="Light colours"><div class="lf-palette-heading"><h4>Colour palette</h4><button class="btn" id="lfPaletteReset">Default colours</button></div><p class="lf-help" id="lfPaletteNote"></p><label class="lf-field">Find a palette<input id="lfPaletteSearch" type="search" placeholder="Lava, Ocean, Forest…"></label><div id="lfPaletteList" class="lf-palette-list" aria-label="Colour palettes"></div><label class="lf-solid" id="lfSolidLabel">Choose one colour<input id="lfSolid" type="color" value="#ff0000"><span id="lfPaletteSelection">Custom colours</span></label></section>
+                    <div id="lfEffectFields" class="lf-fields"></div>
+                    <details class="lf-advanced"><summary>Advanced effect controls</summary><div id="lfAdvancedFields" class="lf-fields"></div></details>
+                    <details class="lf-advanced"><summary>Output settings</summary><div id="lfVirtualFields" class="lf-fields"></div><p class="lf-help">Mapping and segment editing remain available in the full LedFx interface.</p></details>
+                    <p class="lf-help" id="lfEffectUnsupported"></p>
+                </section>
+            </div>
+        </div>
+        <div id="lf-scenes" class="lf-tab-view" role="tabpanel" hidden>
+            <div class="panel lf-scene-create"><div><h3>Save this moment</h3><p>Capture the current effect on every LedFx output.</p></div><label class="lf-field">Scene name<input id="lfSceneName" placeholder="Late night listening" maxlength="100"></label><button class="btn btn-primary" id="lfSceneSave">Save scene</button></div>
+            <div id="lfScenes" class="lf-scene-grid"></div><button id="lfSceneUndo" class="btn" hidden>Restore deleted scene</button>
+        </div>
+        <div id="lf-audio" class="lf-tab-view" role="tabpanel" hidden><section class="panel lf-audio-card"><span class="lf-eyebrow">THE SOURCE OF YOUR LIGHTS</span><h3>Listen to your music</h3><p>Choose what LedFx hears. These settings affect the lights, not speaker volume.</p><div id="lfAudioFields" class="lf-fields"></div><p id="lfAudioNote" class="lf-help"></p></section></div>
+        <footer class="lf-footer"><span id="lfVersion">LedFx</span><span>Local control · No cloud account needed</span><a id="lfNative" href="http://127.0.0.1:8888" target="_blank" rel="noopener">Full LedFx interface ↗</a></footer>
+    </div>
+</section>

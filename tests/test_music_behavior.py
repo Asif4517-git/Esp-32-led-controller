@@ -5,7 +5,11 @@ import time
 import urllib.request
 
 import numpy as np
-import soundcard as sc
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from audio_capture import sc
+from windows_audio import _com_scope
 
 BASE = "http://127.0.0.1:5000"
 
@@ -39,8 +43,13 @@ def max_channel(frames):
     return m
 
 
-def play_tone(freq, seconds, amp=0.35):
+def play_tone(freq, seconds, amp=0.02):
     """Play a tone through the default speaker so loopback can capture it."""
+    with _com_scope():
+        return _play_tone(freq, seconds, amp)
+
+
+def _play_tone(freq, seconds, amp):
     spk = sc.default_speaker()
     sr = 44100
     t = np.linspace(0, seconds, int(sr * seconds), endpoint=False)
@@ -50,85 +59,104 @@ def play_tone(freq, seconds, amp=0.35):
         p.play(stereo)
 
 
-print("=" * 66)
-print("MUSIC MODE BEHAVIOUR TEST")
-print("=" * 66)
+def main():
+    original = stats()["config"]
+    results = []
+    try:
+        print("=" * 66)
+        print("MUSIC MODE BEHAVIOUR TEST")
+        print("=" * 66)
 
-post("/api/config", {"mode": "music", "power_on": True})
-print("switched to music mode, waiting for the blue/red confirmation…")
-time.sleep(3.5)
+        post("/api/config", {"mode": "music", "music_renderer": "spectrum", "power_on": True})
+        print("switched to music mode, waiting for the blue/red confirmation…")
+        time.sleep(3.5)
 
-# ---------------------------------------------------------------- silence
-print("\n1. SILENCE (nothing playing)")
-frames = sample_colors(seconds=2.5)
-peak = max_channel(frames)
-print(f"   frames sampled: {len(frames)}")
-print(f"   brightest channel value: {peak}")
-if peak <= 2:
-    print("   PASS - strip is completely dark in silence")
-else:
-    print("   FAIL - strip is still lit with no audio")
+        # ---------------------------------------------------------------- silence
+        print("\n1. SILENCE (nothing playing)")
+        frames = sample_colors(seconds=2.5)
+        peak = max_channel(frames)
+        print(f"   frames sampled: {len(frames)}")
+        print(f"   brightest channel value: {peak}")
+        if peak <= 2:
+            results.append(True)
+            print("   PASS - strip is completely dark in silence")
+        else:
+            results.append(False)
+            print("   FAIL - strip is still lit with no audio")
 
-# ---------------------------------------------------------------- bass
-print("\n2. BASS TONE (200 Hz)")
-threading.Thread(target=play_tone, args=(200, 2.5), daemon=True).start()
-time.sleep(0.4)
-frames = sample_colors(seconds=2.0)
-peak = max_channel(frames)
-print(f"   brightest channel value: {peak}")
-if peak > 25:
-    print("   PASS - strip lights up on bass")
-else:
-    print("   FAIL - bass did not light the strip")
+        # ---------------------------------------------------------------- bass
+        print("\n2. BASS TONE (200 Hz)")
+        threading.Thread(target=play_tone, args=(200, 2.5), daemon=True).start()
+        time.sleep(0.4)
+        frames = sample_colors(seconds=2.0)
+        peak = max_channel(frames)
+        print(f"   brightest channel value: {peak}")
+        if peak > 25:
+            results.append(True)
+            print("   PASS - strip lights up on bass")
+        else:
+            results.append(False)
+            print("   FAIL - bass did not light the strip")
 
-# ---------------------------------------------------------------- treble
-print("\n3. TREBLE TONE (4 kHz)")
-threading.Thread(target=play_tone, args=(4000, 2.5), daemon=True).start()
-time.sleep(0.4)
-frames = sample_colors(seconds=2.0)
-peak = max_channel(frames)
-print(f"   brightest channel value: {peak}")
-if peak > 15:
-    print("   PASS - strip reacts to treble")
-else:
-    print("   FAIL - treble did not light the strip")
+        # ---------------------------------------------------------------- treble
+        print("\n3. TREBLE TONE (4 kHz)")
+        threading.Thread(target=play_tone, args=(4000, 2.5), daemon=True).start()
+        time.sleep(0.4)
+        frames = sample_colors(seconds=2.0)
+        peak = max_channel(frames)
+        print(f"   brightest channel value: {peak}")
+        if peak > 15:
+            results.append(True)
+            print("   PASS - strip reacts to treble")
+        else:
+            results.append(False)
+            print("   FAIL - treble did not light the strip")
 
-# ------------------------------------------------------- smoothness check
-print("\n4. SMOOTHNESS (frame-to-frame change)")
-time.sleep(2.5)  # let the tone finish
-post("/api/config", {"mode": "music"})
-threading.Thread(target=play_tone, args=(120, 4.0), daemon=True).start()
-time.sleep(0.5)
-frames = sample_colors(seconds=3.0, interval=0.05)
+        # ------------------------------------------------------- smoothness check
+        print("\n4. SMOOTHNESS (frame-to-frame change)")
+        time.sleep(2.5)  # let the tone finish
+        post("/api/config", {"mode": "music"})
+        threading.Thread(target=play_tone, args=(120, 4.0), daemon=True).start()
+        time.sleep(0.5)
+        frames = sample_colors(seconds=3.0, interval=0.05)
 
-jumps = []
-prev = None
-for f in frames:
-    # average channel value across the strip
-    avg = np.mean([np.mean(c) for c in f]) if f else 0.0
-    if prev is not None:
-        jumps.append(abs(avg - prev))
-    prev = avg
+        jumps = []
+        prev = None
+        for f in frames:
+            # average channel value across the strip
+            avg = np.mean([np.mean(c) for c in f]) if f else 0.0
+            if prev is not None:
+                jumps.append(abs(avg - prev))
+            prev = avg
 
-if jumps:
-    avg_jump = float(np.mean(jumps))
-    max_jump = float(np.max(jumps))
-    print(f"   average frame-to-frame change: {avg_jump:.1f}")
-    print(f"   largest frame-to-frame change: {max_jump:.1f}")
-    if max_jump < 90:
-        print("   PASS - no harsh jumps, transitions are smooth")
-    else:
-        print("   WARN - some large jumps detected")
+        if jumps:
+            avg_jump = float(np.mean(jumps))
+            max_jump = float(np.max(jumps))
+            print(f"   average frame-to-frame change: {avg_jump:.1f}")
+            print(f"   largest frame-to-frame change: {max_jump:.1f}")
+            if max_jump < 90:
+                print("   PASS - no harsh jumps, transitions are smooth")
+            else:
+                print("   WARN - some large jumps detected")
 
-# ------------------------------------------------------------- return dark
-print("\n5. BACK TO SILENCE")
-time.sleep(4.0)
-frames = sample_colors(seconds=2.0)
-peak = max_channel(frames)
-print(f"   brightest channel value: {peak}")
-if peak <= 2:
-    print("   PASS - strip returned to dark")
-else:
-    print("   FAIL - strip stayed lit after audio stopped")
+        # ------------------------------------------------------------- return dark
+        print("\n5. BACK TO SILENCE")
+        time.sleep(4.0)
+        frames = sample_colors(seconds=2.0)
+        peak = max_channel(frames)
+        print(f"   brightest channel value: {peak}")
+        if peak <= 2:
+            results.append(True)
+            print("   PASS - strip returned to dark")
+        else:
+            results.append(False)
+            print("   FAIL - strip stayed lit after audio stopped")
 
-print("\n" + "=" * 66)
+        print("\n" + "=" * 66)
+    finally:
+        post("/api/config", original)
+    return 0 if results and all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

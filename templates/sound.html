@@ -1,0 +1,232 @@
+{% extends "base.html" %}
+{% set active = 'sound' %}
+{% block title %}ESP 32 RGB Controller — Sound Settings{% endblock %}
+
+{% block styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='sound.css') }}">
+{% endblock %}
+
+{% block content %}
+<section class="sound-head">
+    <div>
+        <span class="eyebrow">Sound and lights</span>
+        <h1>Sound Settings</h1>
+        <p>Play through your back speakers and front amplifier, then choose how your lights follow the music.</p>
+    </div>
+    <div class="sound-health" id="soundTechnicalHealth">
+        <span class="health-pill" id="routingHealthAdvanced"><i></i>Routing</span>
+        <span class="health-pill" id="coreAudioHealth"><i></i>Core Audio</span>
+        <span class="health-pill warning" id="dspHealth"><i></i>DSP setup required</span>
+    </div>
+</section>
+
+<section class="panel sound-power-panel">
+    <div>
+        <h2 id="routerHealth"><i></i>Dual sound is OFF</h2>
+        <p id="dualSoundMessage">One click connects both outputs and makes Windows volume control them together.</p>
+    </div>
+    <button class="btn btn-primary" id="dualSoundBtn" type="button">Turn on dual sound</button>
+    <div class="sound-callout warning" id="defaultDeviceWarning" hidden>
+        <span id="defaultDeviceWarningText">Windows volume keys are controlling another output.</span>
+        <button class="btn btn-sm btn-primary" id="fixDefaultCableBtn">Fix Windows volume</button>
+    </div>
+</section>
+
+<section class="panel routing-panel" id="routingPanel">
+    <div>
+        <span class="eyebrow">Audio routing</span>
+        <h2>Playback mode</h2>
+        <p id="routingDescription">Legacy mode uses normal Windows routing and cannot provide independent mirrored output levels.</p>
+    </div>
+    <label class="compact-field">Mode
+        <select id="routingMode">
+            <option value="legacy">Legacy (old Windows / Stereo Mix path)</option>
+            <option value="dual">Dual output router (VB-Cable)</option>
+            <option value="amplifier">Amplifier only (VB-Cable)</option>
+        </select>
+    </label>
+    <button class="btn btn-primary" id="applyRoutingBtn">Apply routing mode</button>
+    <span id="routingDraft" role="status"></span>
+    <div class="sound-callout" id="routerSetup"></div>
+    <div class="routing-actions">
+        <button class="btn btn-sm" id="couplingTestBtn">Check output volume links</button>
+        <button class="btn btn-sm" id="cableDefaultBtn">Set CABLE Input as Windows default</button>
+        <button class="btn btn-sm" id="restoreDefaultBtn">Restore previous Windows default</button>
+        <button class="btn btn-sm" id="legacyFallbackBtn">Fallback to Legacy / Speakers</button>
+        <button class="btn btn-sm" id="ampOnlyBtn">Amplifier only</button>
+    </div>
+    <p class="panel-note">Apply backs up endpoint levels, APO files and Stereo Mix Listen, then turns Listen off before opening streams. A failed start restores them; if necessary, Speakers becomes the safety default. Legacy selects Speakers when CABLE is default. In direct router mode, Windows volume &amp; mute on CABLE Input act as the Master control.</p>
+    <p id="routerCounters" class="panel-note" aria-live="off"></p>
+</section>
+
+<section class="sound-hero panel">
+    <div class="master-control">
+        <div class="master-icon">◉</div>
+        <div class="master-copy">
+            <span>Main volume (same as Windows volume)</span>
+            <strong id="masterValue">50%</strong>
+            <small>The speaker and amplifier sliders adjust each output on top of this.</small>
+        </div>
+        <div class="master-slider-row">
+            <input type="range" id="masterVolume" min="0" max="100" value="50" aria-label="Master volume">
+            <button class="icon-btn" id="masterMuteBtn" type="button" title="Mute Windows master">🔊</button>
+        </div>
+    </div>
+    <canvas id="heroVisualizer" width="900" height="150" aria-label="Live audio spectrum"></canvas>
+    <div class="visualizer-foot">
+        <label for="captureOutput">Music source</label>
+        <select id="captureOutput"></select>
+        <span id="captureState">Connecting…</span>
+    </div>
+</section>
+
+<div class="sound-section-title">
+    <div><h2>Your outputs</h2><p class="panel-note">Set each output's volume, mute, and bass separately.</p></div>
+</div>
+<div class="audio-device-grid" id="audioDeviceGrid">
+    <div class="panel device-loading">Detecting Windows audio endpoints…</div>
+</div>
+<div class="sound-callout" id="couplingResult" hidden></div>
+
+<section class="dsp-status panel" id="dspStatusPanel">
+    <div class="dsp-status-icon">DSP</div>
+    <div>
+        <h2 id="dspStatusTitle">Checking audio processing backend…</h2>
+        <p id="dspStatusText">Equalizer settings are only marked active when a real processing backend is connected.</p>
+    </div>
+    <a class="btn btn-primary" id="dspInstallLink" href="https://sourceforge.net/projects/equalizerapo/" target="_blank" rel="noopener">Get Equalizer APO</a>
+</section>
+
+<section class="eq-workspace panel">
+    <div class="eq-toolbar">
+        <div><h2>Equalizer</h2></div>
+        <label class="compact-field">Editing output
+            <select id="eqOutput"></select>
+        </label>
+        <label class="switch-row">
+            <input type="checkbox" id="eqEnabled"><span class="switch"></span><span>Use equalizer</span>
+        </label>
+    </div>
+
+    <div class="preset-strip" id="presetStrip"></div>
+    <canvas id="eqGraph" width="1000" height="250" aria-label="Drag band gain points; this graph shows selected band gains, not measured response"></canvas>
+    <div class="eq-bands" id="eqBands"></div>
+
+    <div class="eq-footer">
+        <span id="eqSaveState">Select an output to edit its profile.</span>
+        <button class="btn" id="resetSoundBtn">Reset this output</button>
+    </div>
+    <div class="movement-controls">
+        <label class="feature-toggle"><span><strong>Moving sound — left / right</strong><small>A gentle stereo sweep on the selected output.</small></span><input type="checkbox" id="movementToggle"><i></i></label>
+        <div class="enhance-grid">
+            <div class="field"><label for="movementSpeed">Movement speed <span id="movementSpeedValue" class="range-value">One sweep every 7 seconds</span></label><input type="range" id="movementSpeed" min="0.03" max="1" step="0.01" value="0.15"></div>
+            <div class="field"><label for="movementDepth">Movement strength <span id="movementDepthValue" class="range-value">70%</span></label><input type="range" id="movementDepth" min="0" max="1" step="0.05" value="0.7"></div>
+        </div>
+        <p id="movementState" class="panel-note">Off. Normal stereo plays when this switch is off.</p>
+    </div>
+</section>
+
+<div class="sound-columns" id="soundColumns">
+    <section class="panel enhancement-panel" id="enhancementPanel">
+        <span class="eyebrow">Equalizer APO filters</span>
+        <h2>Audio enhancements</h2>
+
+        <div class="enhance-grid">
+            <div class="field">
+                <label>Preamp <span class="range-value" id="preampValue">0.0 dB</span></label>
+                <input type="range" id="preamp" min="-20" max="12" step="0.5" value="0">
+            </div>
+            <div class="field">
+                <label>Bass shelf <span class="range-value" id="bassBoostValue">0.0 dB</span></label>
+                <input type="range" id="bassBoost" min="-12" max="12" step="0.5" value="0">
+            </div>
+            <div class="field">
+                <label>Treble shelf <span class="range-value" id="trebleValue">0.0 dB</span></label>
+                <input type="range" id="treble" min="-12" max="12" step="0.5" value="0">
+            </div>
+            <div class="field">
+                <label>Synchronization delay <span class="range-value" id="delayValue">0 ms</span></label>
+                <input type="range" id="delayMs" min="0" max="500" step="1" value="0">
+            </div>
+        </div>
+
+        <div class="toggle-list">
+            <label class="feature-toggle"><span><strong>Quiet pauses</strong><small>Gently silence tiny leftover signals after the music stops. Cannot remove electrical hiss.</small></span><input type="checkbox" id="quietPausesToggle" checked><i></i></label>
+            <label class="feature-toggle"><span><strong>Mono downmix</strong><small>Mix left and right equally in the selected processing backend.</small></span><input type="checkbox" id="monoToggle"><i></i></label>
+            <label class="feature-toggle"><span><strong>Clipping protection</strong><small>Automatically reserves preamp headroom for positive EQ boosts.</small></span><input type="checkbox" id="clipToggle" checked><i></i></label>
+            <label class="feature-toggle"><span><strong>Loudness contour</strong><small>Available in the direct VB-Cable DSP path; disabled in Legacy APO mode.</small></span><input type="checkbox" id="loudnessToggle"><i></i></label>
+            <label class="feature-toggle"><span><strong>Soft limiter</strong><small>Available in the direct VB-Cable DSP path; prevents digital clipping.</small></span><input type="checkbox" id="limiterToggle"><i></i></label>
+        </div>
+    </section>
+
+    <section class="panel lighting-audio-panel" id="lightingPanel">
+        <h2>Lights follow music</h2>
+        <p class="panel-note">These settings change the lights, not the sound.</p>
+
+        <div class="mini-spectrum">
+            <div><span>Bass</span><i id="bassMeter"></i><b id="bassMeterValue">0%</b></div>
+            <div><span>Mid</span><i id="midMeter"></i><b id="midMeterValue">0%</b></div>
+            <div><span>Treble</span><i id="trebleMeter"></i><b id="trebleMeterValue">0%</b></div>
+        </div>
+
+        <div class="field">
+            <label>Bass sensitivity <span class="range-value" id="lightBassValue">1.0×</span></label>
+            <input type="range" id="lightBass" min="0" max="3" step="0.05" value="1">
+        </div>
+        <div class="field">
+            <label>Mid sensitivity <span class="range-value" id="lightMidValue">1.0×</span></label>
+            <input type="range" id="lightMid" min="0" max="3" step="0.05" value="1">
+        </div>
+        <div class="field">
+            <label>Treble sensitivity <span class="range-value" id="lightTrebleValue">1.0×</span></label>
+            <input type="range" id="lightTreble" min="0" max="3" step="0.05" value="1">
+        </div>
+        <div class="field">
+            <label>Reaction speed <span class="range-value" id="reactionValue">55%</span></label>
+            <input type="range" id="reactionSpeed" min="0.05" max="1" step="0.05" value="0.55">
+        </div>
+        <div class="field">
+            <label for="lightingRenderer">Visualization mode</label>
+            <select id="lightingRenderer">
+                <option value="spectrum">Spectrum bars</option>
+                <option value="mirror_spectrum">Mirror spectrum</option>
+                <option value="bass_pulse">Bass pulse</option>
+                <option value="vu_meter">VU meter</option>
+                <option value="beat_pulse">Beat pulse</option>
+                <option value="beat_flash">Beat flash</option>
+                <option value="beat_spectrum">Beat spectrum</option>
+                <option value="rainbow">Rainbow</option>
+                <option value="mid_wave">Mid-frequency wave</option>
+                <option value="energy_ripple">Energy ripple</option>
+                <option value="comet">Comet</option>
+                <option value="duo_tone">Duo tone</option>
+            </select>
+        </div>
+        <a href="/settings#music" class="text-link">Open all music-lighting options →</a>
+    </section>
+</div>
+
+<details class="panel sound-advanced" id="soundAdvanced"><summary>Advanced settings and recovery</summary><div id="advancedContent"></div></details>
+
+<section class="panel sound-notes" id="soundNotes">
+    <h2>What changes on this PC</h2>
+    <div class="notes-grid">
+        <div><strong>Routing modes</strong><p>Direct modes capture only VB-Cable and never either physical output. Legacy mode remains available but cannot provide independent mirrored signal levels.</p></div>
+        <div><strong>Stereo Mix safety</strong><p>Direct routing saves and disables Stereo Mix Listen before opening streams. Startup failures and Legacy restore the saved state. Restoration errors remain visible and retain the recovery file.</p></div>
+        <div><strong>DSP is explicit</strong><p>Direct mode uses app DSP. Legacy uses Equalizer APO. A saved APO file is labeled configured, not proof of processing. Loudness is a static bass/treble contour; dynamic loudness normalization and a look-ahead brickwall limiter are unavailable.</p></div>
+    </div>
+</section>
+<section class="panel sound-notes" id="soundRecovery">
+    <h2>Recovery and verification</h2>
+    <p>APO files are backed up before edits. Restore is available in Legacy; unrelated configuration is preserved. Restarting the app reloads the saved routing mode and endpoint IDs.</p>
+    <div class="routing-actions"><select id="apoBackup" aria-label="APO backup"></select><button class="btn" id="restoreApoBtn">Restore APO backup</button></div>
+    <label class="switch-row"><input type="checkbox" id="startWithWindows"><span class="switch"></span><span>Start controller and tray at Windows sign-in</span></label>
+    <p id="startupState" class="panel-note"></p>
+    <p>Measurements below come from the saved local verification report. WASAPI loopback measures the digital endpoint signal; it cannot hear analogue hiss, amplifier output or room sound.</p>
+    <pre id="audioVerification">No real-path measurement recorded.</pre>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='sound.js') }}"></script>
+{% endblock %}

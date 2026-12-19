@@ -6,4 +6,8 @@ requests==2.32.5
 mss==10.2.0
 soundcard==0.4.3
 sounddevice==0.5.6
+scipy>=1.15,<2
+pycaw>=20260927,<20270000
+pystray>=0.19.5,<0.20
+comtypes>=1.5.0,<2
 nvidia-ml-py==13.615.71

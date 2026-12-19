@@ -14,8 +14,9 @@ const LED = {
 
 async function apiGet(path) {
     const r = await fetch(path);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.json();
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || data.message || `HTTP ${r.status}`);
+    return data;
 }
 
 async function apiPost(path, body) {
@@ -24,8 +25,9 @@ async function apiPost(path, body) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
     });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.json();
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || data.message || `HTTP ${r.status}`);
+    return data;
 }
 
 /** Update a config value and apply it instantly (no save button). */
@@ -232,8 +234,9 @@ async function pollStatus() {
 document.addEventListener('DOMContentLoaded', async () => {
     // Remember this page so the desktop shortcut can reopen it next time
     const page = location.pathname.startsWith('/custom') ? 'custom'
-        : location.pathname.startsWith('/settings') ? 'settings'
-            : 'home';
+        : location.pathname.startsWith('/sound') ? 'sound'
+            : location.pathname.startsWith('/settings') ? 'settings'
+                : 'home';
     apiPost('/api/last-page', { page }).catch(() => {});
 
     const powerBtn = document.getElementById('powerBtn');

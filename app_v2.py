@@ -1946,14 +1946,17 @@ def api_sound_status():
     master_volume = config.get("audio_master_volume", 50)
     master_mute = bool(config.get("audio_master_mute", False))
     if routing_mode != "legacy":
-        if cable_id and not default_is_cable:
+        if cable_id and not default_is_cable and router_status.get("running"):
             default_warning = (
                 f"Windows default output is '{default_dev.get('name', 'another device')}', not CABLE Input. "
                 "Taskbar and keyboard volume keys control the Windows default device; switch Windows default to CABLE Input."
             )
             source_warning = default_warning
         cable = next((d for d in outputs.get("devices", []) if d["id"] == cable_id), None)
-        if cable and cable.get("volume") is not None:
+        if not router_status.get("running") and default_dev.get("volume") is not None:
+            master_volume = default_dev["volume"]
+            master_mute = bool(default_dev.get("mute", False))
+        elif cable and cable.get("volume") is not None:
             master_volume = cable["volume"]
             master_mute = bool(cable.get("mute", False))
         elif router_status.get("running"):
@@ -2164,9 +2167,8 @@ def api_sound_master():
     has_mute = "mute" in data and data.get("mute") is not None
     value = max(0.0, min(100.0, float(data.get("value", config.get("audio_master_volume", 50)))))
     muted = bool(data.get("mute")) if has_mute else bool(config.get("audio_master_mute", False))
-    roles = config.get("audio_output_roles", {})
     try:
-        if config.get("audio_routing_mode") != "legacy":
+        if config.get("audio_routing_mode") != "legacy" and audio_router.status().get("running"):
             cable_id = ((audio_router.devices().get("cable_render") or {}).get("id"))
             gain = None
             if cable_id:
@@ -2189,16 +2191,30 @@ def api_sound_master():
             return jsonify({"success": True, "volume": value, "mute": muted,
                             "gain": audio_router.master_gain, "router": audio_router.status()})
         else:
-            result = windows_audio.set_master(
-                [roles.get("speaker"), roles.get("amplifier")], value)
+            # When Dual is waiting for a missing output, the playable Windows
+            # default is the master. Never write the missing endpoint or the
+            # disconnected router's CABLE Input as if they were audible.
+            output_state = windows_audio.list_outputs()
+            default_id = output_state.get("default_id")
+            if not default_id:
+                raise AudioControlError("No Windows output is available. Reconnect a speaker and retry.")
+            default_device = next((d for d in output_state.get("devices", []) if d["id"] == default_id), {})
+            if "cable" in default_device.get("name", "").lower():
+                raise AudioControlError("Dual sound is waiting for its output. Select a physical speaker as the Windows default until it reconnects.")
+            if has_value:
+                windows_audio.set_volume(default_id, value)
             if has_mute:
-                for eid in (roles.get("speaker"), roles.get("amplifier")):
-                    if eid:
-                        windows_audio.set_mute(eid, muted)
+                windows_audio.set_mute(default_id, muted)
+            current_master = windows_audio.get_device(default_id)
+            value = current_master["volume"]
+            muted = bool(current_master["mute"])
         config["audio_master_volume"] = value
         config["audio_master_mute"] = muted
         save_config()
-        return jsonify(result)
+        return jsonify({"success": True, "volume": value, "mute": muted,
+                        "device": current_master})
+    except AudioControlError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 409
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
 
@@ -2605,11 +2621,8 @@ if __name__ == "__main__":
                 recover_audio_safety(str(exc))
             except Exception:
                 logging.exception("Could not establish a playable safety output")
-    else:
-        try:
-            windows_audio.restore_endpoints(config.get("audio_legacy_controls", {}).values())
-        except Exception as exc:
-            routing_warning = str(exc)
+    # Windows keeps endpoint levels across launches. Replaying saved Legacy
+    # slider values here would lower a volume changed after the app last ran.
     start_control_thread()
     threading.Thread(target=router_watchdog, daemon=True, name="audio-router-watchdog").start()
     threading.Thread(target=stats_sampler, daemon=True).start()

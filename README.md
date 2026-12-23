@@ -277,6 +277,10 @@ would otherwise be silent; the next successful start reclaims CABLE only
 when the fallback is still owned by this app. A recovery journal also survives
 a forced process exit. Windows restart and physical reconnect still require
 real machine verification; no firmware changes are involved.
+If a saved physical output is missing, Dual waits and the website master
+controls the currently playable Windows default speaker. Startup does not
+replay old Legacy slider levels over a volume changed in Windows. Reconnect
+the missing output to let the saved Dual route retry.
 
 See [the audio audit and verification guide](docs/AUDIO-CONTROL.md) for control
 coverage, root causes, measurements, rollback details and free noise checks.

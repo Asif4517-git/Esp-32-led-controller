@@ -609,6 +609,34 @@ def _route_controls_for_roles(roles: dict) -> dict:
     return controls
 
 
+def ensure_playable_default() -> bool:
+    """When the router is down, never leave Windows playing into silent VB-Cable."""
+    global routing_warning
+    with audio_routing_lock:
+        if audio_router.starting or audio_router.status().get("running"):
+            return False
+        state = windows_audio.list_outputs()
+        devices = state.get("devices", [])
+        default = next((d for d in devices if d.get("id") == state.get("default_id")), {})
+        if "cable" not in default.get("name", "").lower():
+            return False
+        roles = config.get("audio_output_roles", {})
+        fallback = next((d for role in ("speaker", "amplifier")
+                         for d in devices if d.get("id") == roles.get(role)
+                         and d.get("active") and "cable" not in d.get("name", "").lower()), None)
+        if not fallback:
+            routing_warning = "Dual sound is off and no physical sound output is available in Windows."
+            return False
+        if not config.get("audio_safety_default_restore"):
+            config["audio_safety_default_restore"] = {
+                "original_id": default["id"], "fallback_id": fallback["id"],
+                "default_roles": windows_audio.default_roles()}
+            save_config()
+        windows_audio.set_default(fallback["id"])
+        routing_warning = (routing_warning or "Dual sound stopped.") + f" Windows sound is playing through {fallback['name']} until dual sound can start."
+        return True
+
+
 def recover_audio_safety(reason: str):
     """Restore a failed session and keep Windows audible while a sink is missing."""
     global routing_warning, owns_audio_session
@@ -617,20 +645,8 @@ def recover_audio_safety(reason: str):
         audio_router.stop()
         errors = routing_recovery.restore() if owns_audio_session or routing_recovery.load() else []
         owns_audio_session = bool(errors)
-        state = windows_audio.list_outputs()
-        devices = state.get("devices", [])
-        default = next((d for d in devices if d.get("is_default")), {})
-        roles = config.get("audio_output_roles", {})
-        fallback = next((d for endpoint in (roles.get("speaker"), roles.get("amplifier"))
-                         for d in devices if d["id"] == endpoint and d.get("active")
-                         and "cable" not in d["name"].lower()), None)
         routing_warning = reason + " " + ("Recovery needs attention: " + "; ".join(errors) if errors else "Saved Windows audio state restored.")
-        if fallback and "cable" in default.get("name", "").lower():
-            config["audio_safety_default_restore"] = {"original_id": default["id"],
-                "fallback_id": fallback["id"], "default_roles": windows_audio.default_roles()}
-            save_config()
-            windows_audio.set_default(fallback["id"])
-            routing_warning += f" Safety output: {fallback['name']}. The saved direct mode retries automatically when its endpoints return."
+        ensure_playable_default()
 
 
 def apply_audio_routing(mode: str) -> dict:
@@ -682,8 +698,10 @@ def apply_audio_routing(mode: str) -> dict:
         ids = [roles[role] for role in required]
         if len(set(ids)) != len(ids) or any("cable" in names.get(i, "").lower() for i in ids):
             raise AudioControlError("Choose distinct physical outputs; a cable endpoint would create a feedback loop.")
-        if any(i not in names for i in ids):
-            raise AudioControlError("A saved physical endpoint is disconnected. Reconnect it or explicitly select its replacement.")
+        missing = [role for role in required if roles[role] not in names]
+        if missing:
+            labels = {"speaker": "Speakers (back port)", "amplifier": "Amplifier (front port)"}
+            raise AudioControlError(f"{', '.join(labels[role] for role in missing)} is not available in Windows. Reconnect or enable that output, then click Turn on dual sound.")
         current = windows_audio.list_outputs()
         safety = config.get("audio_safety_default_restore") or {}
         owns_fallback = safety and current.get("default_id") == safety.get("fallback_id")
@@ -725,10 +743,7 @@ def apply_audio_routing(mode: str) -> dict:
             if cable_id:
                 master_volume_monitor.start(cable_id)
             if owns_fallback:
-                if safety.get("default_roles"):
-                    windows_audio.restore_defaults(safety["default_roles"])
-                else:
-                    windows_audio.set_default(inventory["cable_render"]["id"])
+                windows_audio.set_default(inventory["cable_render"]["id"])
                 config.pop("audio_safety_default_restore", None)
         except Exception as exc:
             idle_output_mute.stop()
@@ -769,6 +784,16 @@ def router_watchdog():
         mode = config.get("audio_routing_mode", "legacy")
         router_state = audio_router.status()
         if mode != "legacy" and not audio_router.starting and not router_state.get("running"):
+            # A user or Windows can switch the default back to VB-Cable while
+            # the physical output is missing. Guard this even during retry backoff.
+            if audio_routing_lock.acquire(blocking=False):
+                try:
+                    if config.get("audio_routing_mode") == mode:
+                        ensure_playable_default()
+                except Exception:
+                    logging.exception("Could not select the playable safety output")
+                finally:
+                    audio_routing_lock.release()
             now = time.monotonic()
             detail = audio_router.error_detail or {}
             if now >= router_retry_at and detail.get("retryable", True):
@@ -2033,7 +2058,10 @@ def api_sound_dual_sound():
             result = apply_audio_routing("legacy")
             previous = config.get("audio_dual_previous_defaults")
             if previous:
-                windows_audio.restore_defaults(previous)
+                active = {d["id"]: d for d in windows_audio.list_outputs().get("devices", []) if d.get("active")}
+                if all(endpoint_id in active and "cable" not in active[endpoint_id]["name"].lower()
+                       for endpoint_id in previous.values()):
+                    windows_audio.restore_defaults(previous)
                 config.pop("audio_dual_previous_defaults", None)
                 save_config()
             return jsonify({"success": True, "enabled": False, "router": result})
@@ -2042,6 +2070,13 @@ def api_sound_dual_sound():
         cable_id = (inventory.get("cable_render") or {}).get("id")
         if not inventory.get("vb_cable_installed") or not cable_id:
             raise AudioControlError("CABLE Input is unavailable. Connect VB-Cable, then try again.")
+        roles = windows_audio.detect_roles(config.get("audio_output_roles"))
+        active_ids = {d["id"] for d in windows_audio.list_outputs().get("devices", []) if d.get("active")}
+        missing = [role for role in ("speaker", "amplifier") if roles.get(role) not in active_ids]
+        if missing:
+            ensure_playable_default()
+            labels = {"speaker": "Speakers (back port)", "amplifier": "Amplifier (front port)"}
+            raise AudioControlError(f"{', '.join(labels[role] for role in missing)} is not available in Windows. Reconnect or enable it, then click Turn on dual sound.")
         before = windows_audio.default_roles()
         changed = any(device_id != cable_id for device_id in before.values())
         if changed:
@@ -2068,6 +2103,10 @@ def api_sound_dual_sound():
         return jsonify({"success": True, "enabled": True, "router": result})
     except Exception as exc:
         logging.exception("One-click dual sound failed")
+        try:
+            ensure_playable_default()
+        except Exception:
+            logging.exception("Could not select a playable safety output after dual sound failed")
         return jsonify({"success": False, "error": str(exc)}), 409
 
 @app.route("/api/sound/roles", methods=["POST"])

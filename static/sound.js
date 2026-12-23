@@ -54,7 +54,11 @@ function setHealth(data) {
     routerHealth.classList.toggle('warning', false);
     routerHealth.innerHTML = `<i></i>${routingMode === 'dual' && router.running ? 'Dual sound is ON' : 'Dual sound is OFF'}`;
     const primaryMessage=byId('dualSoundMessage');
-    if(primaryMessage)primaryMessage.textContent=router.degraded?'One output disconnected. The app is trying to reconnect it.':router.error&&!router.running?'Could not connect both outputs. Open Advanced for details.':'Windows volume controls both outputs when dual sound is on.';
+    const activeIds=new Set((data.outputs?.devices||[]).filter(device=>device.active).map(device=>device.id));
+    const missingOutput=(['speaker','amplifier'].find(role=>data.roles?.[role]&&!activeIds.has(data.roles[role])));
+    if(primaryMessage)primaryMessage.textContent=missingOutput&&!router.running
+        ? `${missingOutput==='amplifier'?'Amplifier (front port)':'Speakers (back port)'} is missing in Windows. Reconnect or enable it, then click Turn on dual sound.`
+        :router.degraded?'One output disconnected. The app is trying to reconnect it.':router.error&&!router.running?'Could not connect both outputs. Open Advanced for details.':'Windows volume controls both outputs when dual sound is on.';
     const advancedHealth=byId('routingHealthAdvanced');
     if(advancedHealth)advancedHealth.textContent=routingMode==='dual'?'Both outputs':routingMode==='amplifier'?'Amplifier only':'Normal Windows sound';
     const powerButton=byId('dualSoundBtn');
@@ -73,7 +77,7 @@ function setHealth(data) {
         : 'The free VB-Cable driver is missing. Install it, restart Windows, then try again.';
     const defaultWarn = byId('defaultDeviceWarning');
     if (defaultWarn) {
-        const showDefaultWarn = direct && installed && data.default_is_cable === false;
+        const showDefaultWarn = direct && installed && !!router.running && data.default_is_cable === false;
         defaultWarn.hidden = !showDefaultWarn;
         if (showDefaultWarn && byId('defaultDeviceWarningText')) {
             byId('defaultDeviceWarningText').textContent = 'Windows volume keys are controlling another output. Click Fix Windows volume.';

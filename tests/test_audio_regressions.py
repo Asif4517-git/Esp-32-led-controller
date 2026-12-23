@@ -203,6 +203,7 @@ class RoutingTransactionRegressions(unittest.TestCase):
         self.windows.detect_roles.return_value = {"speaker":"A","amplifier":"B"}
         self.router.devices.return_value = {"vb_cable_installed":True,"cable_render":{"id":"cable"}}
         self.router.status.return_value = {"running":False,"error":"write failure"}
+        self.router.starting = False
         self.router.start.return_value = {"running":True}
         self.apo.config_dir.return_value = None
         self.windows.stereo_mix_listen.return_value = {"available":True,"enabled":False}
@@ -274,6 +275,28 @@ class RoutingTransactionRegressions(unittest.TestCase):
         self.assertEqual(self.app.config["audio_safety_default_restore"]["original_id"],"cable")
         self.assertEqual(self.app.config["audio_routing_mode"],"dual")
 
+    def test_missing_front_output_refuses_one_click_before_changing_default(self):
+        self.windows.list_outputs.return_value={"available":True,"default_id":"A","devices":[
+            {"id":"A","name":"Speakers","active":True,"is_default":True},
+            {"id":"cable","name":"CABLE Input","active":True,"is_default":False}]}
+        response=self.client.post("/api/sound/dual-sound",json={"enabled":True})
+        self.assertEqual(response.status_code,409)
+        self.assertIn("Amplifier (front port)",response.get_json()["error"])
+        self.windows.set_default.assert_not_called()
+        self.recovery.prepare.assert_not_called()
+
+    def test_silent_cable_default_is_moved_to_rear_without_changing_levels(self):
+        self.app.config["audio_routing_mode"]="dual"
+        self.windows.list_outputs.return_value={"available":True,"default_id":"cable","devices":[
+            {"id":"cable","name":"CABLE Input","active":True,"is_default":True},
+            {"id":"A","name":"Speakers","active":True,"is_default":False}]}
+        self.router.starting=False
+        self.router.status.return_value={"running":False}
+        self.assertTrue(self.app.ensure_playable_default())
+        self.windows.set_default.assert_called_once_with("A")
+        self.windows.set_volume.assert_not_called()
+        self.assertEqual(self.app.config["audio_safety_default_restore"]["original_id"],"cable")
+
     def test_one_click_switches_windows_default_before_routing_and_saves_undo(self):
         self.windows.default_roles.return_value={"eConsole":"A","eMultimedia":"A","eCommunications":"A"}
         events=[]
@@ -300,6 +323,7 @@ class RoutingTransactionRegressions(unittest.TestCase):
 
     def test_website_master_controls_cable_not_physical_outputs(self):
         self.app.config["audio_routing_mode"]="dual"
+        self.router.status.return_value={"running":True}
         self.router.master_gain=0
         self.windows.endpoint_gain_state.return_value={"volume":0,"mute":False,"gain":0}
         response=self.client.post("/api/sound/master",json={"value":0})
@@ -319,6 +343,7 @@ class RoutingTransactionRegressions(unittest.TestCase):
 
     def test_master_endpoint_sync_preserves_individual_trims(self):
         self.app.config["audio_routing_mode"] = "dual"
+        self.router.status.return_value={"running":True}
         self.app.config["audio_route_controls"] = {
             "A": {"volume": 100.0, "mute": False, "gain_trim_db": 0.0, "balance": 0.0},
             "B": {"volume": 35.0, "mute": False, "gain_trim_db": 2.0, "balance": 0.0},

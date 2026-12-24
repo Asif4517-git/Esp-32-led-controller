@@ -198,6 +198,12 @@ and presets, scenes, audio input/delay/threshold, global pause/brightness and
 live polling. It uses a same-origin Flask proxy to avoid browser CORS issues.
 
 Open **Sound** in the top navigation for Windows audio and lighting controls.
+**Show Windows volume on lights** briefly blends the controller's WLED strip
+to white when the Windows volume keys or website master slider change: a
+higher volume gives a brighter white, then the previous light mode returns.
+The switch is on the Sound page and is on by default. LedFx retains control
+of the strip when LedFx music lighting is active.
+
 The existing rear **Speakers (Realtek Audio)** and front **Realtek HD Audio
 2nd output** are selected by persistent Windows endpoint IDs. The app never
 silently replaces a disconnected amplifier with HDMI or a virtual cable.
@@ -340,6 +346,7 @@ every key with its default value.
 | `music_sensitivity` | `1.6` | Beat-detection threshold |
 | `music_bass_sensitivity` / `music_mid_sensitivity` / `music_treble_sensitivity` | `1.0` | Per-range gain applied to lighting analysis only |
 | `music_reaction_speed` | `0.55` | FFT attack/release response used by WLED lighting |
+| `volume_light_enabled` | `true` | Brief white volume display in controller lighting modes |
 | `audio_output_roles` | auto-detected | Core Audio endpoint IDs assigned to speakers and amplifier |
 | `audio_dsp_profiles` | `{}` | Persistent Equalizer APO profile keyed by output endpoint ID |
 | `screen_mode` | `dominant` | `dominant`, `average`, `bands` or `edges` |

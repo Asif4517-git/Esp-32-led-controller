@@ -128,6 +128,33 @@ router_retry_delay = 3.0
 owns_audio_session = False
 _master_save_timer: threading.Timer = None
 _master_save_lock = threading.Lock()
+_volume_light_lock = threading.Lock()
+_volume_light = {"started": 0.0, "level": 0.0}
+
+
+def show_volume_light(volume: float, muted: bool = False):
+    """Queue a visual pulse; only the lighting loop may write to WLED."""
+    if (not config.get("volume_light_enabled", True) or not config.get("power_on")
+            or config.get("mode") == "off" or
+            (config.get("mode") == "music" and config.get("ledfx_enabled"))):
+        return
+    with _volume_light_lock:
+        _volume_light["started"] = time.monotonic()
+        _volume_light["level"] = 0.0 if muted else max(0.0, min(100.0, float(volume)))
+
+
+def volume_light_state(now: float = None):
+    """Return white level, blend and pulse ID during the 1.1 s response."""
+    if not config.get("volume_light_enabled", True):
+        return None
+    with _volume_light_lock:
+        started, level = _volume_light["started"], _volume_light["level"]
+    age = (time.monotonic() if now is None else now) - started
+    if started <= 0 or age < 0 or age >= 1.1:
+        return None
+    fade_in = smoothstep(age / 0.12)
+    fade_out = smoothstep((1.1 - age) / 0.35)
+    return round(255 * level / 100.0), min(fade_in, fade_out), started
 
 
 def _schedule_config_save():
@@ -143,6 +170,8 @@ def _schedule_config_save():
 def _on_windows_master_change(scalar: float, muted: bool, gain: float, external: bool):
     volume = round(max(0.0, min(100.0, float(scalar) * 100.0)), 1)
     audio_router.set_master(volume, bool(muted), gain=gain)
+    if external:
+        show_volume_light(volume, muted)
     if config:
         config["audio_master_volume"] = volume
         config["audio_master_mute"] = bool(muted)
@@ -526,6 +555,7 @@ DEFAULT_CONFIG = {
     "music_mid_sensitivity": 1.0,
     "music_treble_sensitivity": 1.0,
     "music_reaction_speed": 0.55,
+    "volume_light_enabled": True,
 
     # Sound Settings. Endpoint IDs are auto-detected and persisted after the
     # first successful scan. DSP profiles are keyed by endpoint ID.
@@ -846,6 +876,16 @@ def router_watchdog():
                         router_retry_at = time.monotonic() + 5.0
                     finally:
                         audio_routing_lock.release()
+        # In normal Windows routing (or while Dual waits for a device), the
+        # taskbar controls the current physical default. Watch that endpoint
+        # too so volume-key light feedback works outside active Dual mode.
+        if not audio_router.starting and not audio_router.status().get("running"):
+            try:
+                default_id = windows_audio.list_outputs().get("default_id")
+                if default_id:
+                    master_volume_monitor.start(default_id)
+            except Exception:
+                logging.debug("Windows volume light monitor is waiting for a default output", exc_info=True)
         stop_event.wait(1.0)
 
 
@@ -1167,6 +1207,9 @@ def control_loop():
     frame_count = 0
     fps_t0 = time.time()
     last_mode = None
+    volume_light_was_active = False
+    volume_light_base = []
+    custom_pulse_id = None
 
     while not stop_event.is_set():
         try:
@@ -1324,6 +1367,52 @@ def control_loop():
                     music_renderer = None
                 last_mode = mode
                 logging.info(f"Mode -> {mode}")
+
+            # Keep light writes on this thread. The Windows volume callback
+            # only queues a pulse, so it cannot race WLED or the DDP renderer.
+            pulse = volume_light_state()
+            if pulse is not None:
+                white, blend, pulse_id = pulse
+                if mode == "music":
+                    # Keep the lighting capture current while the brief white
+                    # response is shown; physical audio playback is untouched.
+                    if audio_router.running:
+                        audio_router.read(2048)
+                    elif audio_capture is not None:
+                        audio_capture.read(2048)
+                if not volume_light_was_active:
+                    volume_light_base = list(last_colors[:led_count])
+                    volume_light_base += [(0, 0, 0)] * (led_count - len(volume_light_base))
+                volume_light_was_active = True
+                if mode == "custom":
+                    if custom_pulse_id != pulse_id:
+                        ok, err = wled_post({"on": True, "bri": 255, "transition": 2,
+                            "seg": [{"fx": 0, "col": [[white, white, white], [0, 0, 0], [0, 0, 0]]}]})
+                        if ok:
+                            custom_pulse_id = pulse_id
+                            last_colors[:] = [(white, white, white)] * led_count
+                        else:
+                            last_error = err
+                    time.sleep(0.06)
+                else:
+                    target = (white, white, white)
+                    colors = [lerp_rgb(base, target, blend) for base in volume_light_base]
+                    ddp.send_pixels(colors)
+                    last_colors[:] = colors
+                    time.sleep(0.03)
+                continue
+            if volume_light_was_active:
+                volume_light_was_active = False
+                custom_pulse_id = None
+                if mode == "custom":
+                    _last_custom_payload = None
+                    _custom_transition = 4
+                else:
+                    # A paused music source or missing screen frame may not
+                    # render again soon. Restore the saved frame ourselves.
+                    ddp.send_pixels(volume_light_base)
+                    last_colors[:] = volume_light_base
+                    begin_fade(0.35)
 
             # ============================================ PERFORMANCE
             if mode == "performance":
@@ -2227,6 +2316,8 @@ def api_sound_master():
             config["audio_master_volume"] = value
             config["audio_master_mute"] = muted
             save_config()
+            if has_value or has_mute:
+                show_volume_light(value, muted)
             return jsonify({"success": True, "volume": value, "mute": muted,
                             "gain": audio_router.master_gain, "router": audio_router.status()})
         else:
@@ -2250,6 +2341,8 @@ def api_sound_master():
         config["audio_master_volume"] = value
         config["audio_master_mute"] = muted
         save_config()
+        if has_value or has_mute:
+            show_volume_light(value, muted)
         return jsonify({"success": True, "volume": value, "mute": muted,
                         "device": current_master})
     except AudioControlError as exc:

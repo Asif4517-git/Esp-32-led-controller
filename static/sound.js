@@ -476,6 +476,7 @@ function bindUI() {
     byId('couplingTestBtn').addEventListener('click',async e=>{const btn=e.target;btn.disabled=true;btn.textContent='Testing and restoring…';try{const r=await soundPost('/api/sound/coupling-test',{});const box=byId('couplingResult');box.hidden=false;box.textContent=r.message;}catch(err){toast(err.message,'error');}finally{btn.disabled=false;btn.textContent='Probe Windows endpoint sliders (not audio gain)';}});
     [['lightBass','music_bass_sensitivity','lightBassValue',v=>`${Number(v).toFixed(1)}×`],['lightMid','music_mid_sensitivity','lightMidValue',v=>`${Number(v).toFixed(1)}×`],['lightTreble','music_treble_sensitivity','lightTrebleValue',v=>`${Number(v).toFixed(1)}×`],['reactionSpeed','music_reaction_speed','reactionValue',v=>`${Math.round(Number(v)*100)}%`]].forEach(([id,key,label,fmt])=>byId(id).addEventListener('input',e=>{byId(label).textContent=fmt(e.target.value);pushConfigDebounced(key,Number(e.target.value));}));
     byId('lightingRenderer').addEventListener('change',e=>setConfig({music_renderer:e.target.value}));
+    byId('volumeLightToggle').addEventListener('change',e=>setConfig({volume_light_enabled:e.target.checked}));
     const graph=byId('eqGraph');
     function editGraph(e){if(!SOUND.profile)return;const rect=graph.getBoundingClientRect();const i=Math.round(clamp((e.clientX-rect.left-28)/(rect.width-56),0,1)*9);const value=Math.round(clamp(12-(e.clientY-rect.top-28)/(rect.height-56)*24,-12,12)*2)/2;SOUND.profile.bands[i]=value;SOUND.profile.preset='custom';enableProfileForEdit();renderProfileUI();scheduleProfileSave();}
     graph.addEventListener('pointerdown',e=>{graph.setPointerCapture(e.pointerId);editGraph(e);});
@@ -490,6 +491,7 @@ function onConfigLoaded(cfg) {
     byId('masterVolume').value=cfg.audio_master_volume??50;byId('masterValue').textContent=`${Math.round(cfg.audio_master_volume??50)}%`;
     [['lightBass','music_bass_sensitivity','lightBassValue',v=>`${Number(v).toFixed(1)}×`,1],['lightMid','music_mid_sensitivity','lightMidValue',v=>`${Number(v).toFixed(1)}×`,1],['lightTreble','music_treble_sensitivity','lightTrebleValue',v=>`${Number(v).toFixed(1)}×`,1],['reactionSpeed','music_reaction_speed','reactionValue',v=>`${Math.round(Number(v)*100)}%`,.55]].forEach(([id,key,label,fmt,def])=>{const v=cfg[key]??def;byId(id).value=v;byId(label).textContent=fmt(v);});
     byId('lightingRenderer').value=cfg.music_renderer||'spectrum';SOUND.captureId=cfg.music_device_id||null;
+    byId('volumeLightToggle').checked=cfg.volume_light_enabled!==false;
     apiGet('/api/sound/startup').then(r=>{byId('startWithWindows').checked=r.enabled;byId('startupState').textContent=r.message;}).catch(err=>{byId('startupState').textContent=err.message;});
 }
 function onStatusUpdate() { /* WLED status remains handled by shared v2.js. */ }

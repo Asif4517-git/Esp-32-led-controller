@@ -101,3 +101,12 @@ test('default device warning shows when direct mode default is not CABLE Input',
     h.run("setHealth({routing_mode:'dual',default_is_cable:true,router:{vb_cable:{vb_cable_installed:true},running:true}})");
     assert.equal(h.element('defaultDeviceWarning').hidden,true);
 });
+
+test('volume light status reports LedFx handoff errors and clears after recovery',()=>{
+    const h=harness();
+    h.run("onStatusUpdate({config:{volume_light_enabled:true},loop:{volume_light_error:'LedFx is offline'}})");
+    assert.match(h.element('volumeLightStatus').textContent,/LedFx is offline/);
+    assert.equal(h.element('volumeLightStatus').hidden,false);
+    h.run("onStatusUpdate({config:{volume_light_enabled:true},device_online:true,loop:{volume_light:false}})");
+    assert.equal(h.element('volumeLightStatus').hidden,true);
+});

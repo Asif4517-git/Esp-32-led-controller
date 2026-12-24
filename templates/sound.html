@@ -163,7 +163,8 @@
         <h2>Lights follow music</h2>
         <p class="panel-note">These settings change the lights, not the sound.</p>
 
-        <label class="feature-toggle"><span><strong>Show Windows volume on lights</strong><small>The 8 LEDs fill from left to right in white as volume rises. At 50%, four LEDs light up; at 100%, all eight. Then your light mode returns. Turn LedFx off to use this controller effect.</small></span><input type="checkbox" id="volumeLightToggle" checked><i></i></label>
+        <label class="feature-toggle"><span><strong>Show Windows volume on lights</strong><small>The 8 LEDs fill from left to right in white as volume rises. At 50%, four LEDs light up; at 100%, all eight. Then your current light effect returns, including LedFx.</small></span><input type="checkbox" id="volumeLightToggle" checked><i></i></label>
+        <p class="panel-note" id="volumeLightStatus" role="status" hidden></p>
 
         <div class="mini-spectrum">
             <div><span>Bass</span><i id="bassMeter"></i><b id="bassMeterValue">0%</b></div>

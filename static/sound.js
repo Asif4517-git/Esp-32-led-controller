@@ -494,6 +494,13 @@ function onConfigLoaded(cfg) {
     byId('volumeLightToggle').checked=cfg.volume_light_enabled!==false;
     apiGet('/api/sound/startup').then(r=>{byId('startWithWindows').checked=r.enabled;byId('startupState').textContent=r.message;}).catch(err=>{byId('startupState').textContent=err.message;});
 }
-function onStatusUpdate() { /* WLED status remains handled by shared v2.js. */ }
+function onStatusUpdate(data) {
+    const status=byId('volumeLightStatus');
+    if(!status)return;
+    const enabled=data?.config?.volume_light_enabled!==false;
+    const error=data?.loop?.volume_light_error;
+    status.textContent=!enabled?'':error?`Volume lights unavailable: ${error}`:data?.device_online===false?'Volume lights are waiting for WLED to reconnect.':data?.loop?.volume_light?'Showing Windows volume…':'';
+    status.hidden=!status.textContent;
+}
 
 document.addEventListener('DOMContentLoaded',()=>{bindUI();pollSound(true);setInterval(()=>pollSound(false),350);});

@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import os
+import socket
 import sys
 import threading
 import time
@@ -101,6 +102,7 @@ def release_sound_mutation(_error):
 
 config = {}
 ddp: DDPController = None
+off_volume_sender: DDPController = None
 
 # Workers (only the ones the current mode needs are kept alive)
 audio_capture: AudioCapture = None
@@ -135,9 +137,7 @@ _volume_light = {"started": 0.0, "level": 0.0}
 
 def show_volume_light(volume: float, muted: bool = False):
     """Queue a visual pulse; only the lighting loop may write to WLED."""
-    if (not config.get("volume_light_enabled", True) or not config.get("power_on")
-            or config.get("mode") == "off" or
-            (config.get("mode") == "music" and config.get("ledfx_enabled"))):
+    if not config.get("volume_light_enabled", True):
         return
     with _volume_light_lock:
         _volume_light["started"] = time.monotonic()
@@ -164,6 +164,145 @@ def volume_light_frame(base_colors, volume: float, blend: float):
     lit = math.ceil(max(0.0, min(100.0, float(volume))) * count / 100.0)
     return [lerp_rgb(base, (255, 255, 255) if i < lit else (0, 0, 0), blend)
             for i, base in enumerate(base_colors)]
+
+
+class LedFxVolumeHandoff:
+    """Briefly pause only this strip's LedFx virtuals while showing a bar."""
+
+    def __init__(self):
+        self.host = None
+        self.paused_ids = []
+        self.sender = None
+        self.target = None
+        self.retry_at = 0.0
+
+    def recover(self):
+        journal = config.get("volume_light_ledfx_restore")
+        if not journal or self.host or time.monotonic() < self.retry_at:
+            return
+        try:
+            for virtual_id in journal.get("virtuals", []):
+                ledfx_panel.call(journal["host"], "PUT", f"/api/virtuals/{virtual_id}", {"active": True})
+        except Exception as exc:
+            self.retry_at = time.monotonic() + 5.0
+            loop_state["volume_light_error"] = f"Could not resume LedFx yet: {exc}"
+            logging.warning("Volume light LedFx recovery waiting: %s", exc)
+            return
+        config.pop("volume_light_ledfx_restore", None)
+        save_config()
+        loop_state.pop("volume_light_error", None)
+
+    def begin(self, host: str, ip: str, led_count: int):
+        host = local_host(host)
+        ip = DDPController._clean_ip(ip)
+        if self.host == host and self.target == (ip, led_count) and self.sender is not None:
+            return
+        if self.host:
+            self.restore()
+            if self.host:
+                raise RuntimeError("Waiting to hand the previous volume display back to LedFx")
+        self.recover()
+        if config.get("volume_light_ledfx_restore"):
+            raise RuntimeError("Waiting to restore a previous LedFx volume display")
+
+        devices = ledfx_panel.call(host, "GET", "/api/devices").get("devices", {})
+        target_ids = set()
+        for device_id, device in devices.items():
+            address = DDPController._clean_ip((device.get("config") or {}).get("ip_address"))
+            if address == ip:
+                target_ids.add(device_id)
+            elif address:
+                try:
+                    if socket.gethostbyname(address) == socket.gethostbyname(ip):
+                        target_ids.add(device_id)
+                except OSError:
+                    pass
+        if not target_ids:
+            raise RuntimeError("LedFx has no output for this WLED strip; volume display cannot take control safely")
+        virtuals = ledfx_panel.call(host, "GET", "/api/virtuals").get("virtuals", {})
+        paused = [virtual_id for virtual_id, virtual in virtuals.items()
+                  if virtual.get("active") and any(
+                      segment and segment[0] in target_ids for segment in virtual.get("segments", []))]
+        self.sender = DDPController(ip, led_count=led_count)
+        self.target = (ip, led_count)
+        self.host = host
+        self.paused_ids = paused
+        self.retry_at = 0.0
+        if paused:
+            # Persist the undo before mutating LedFx. Restart recovery can
+            # reactivate these virtuals after an interrupted display.
+            config["volume_light_ledfx_restore"] = {"host": host, "virtuals": paused}
+            save_config()
+            try:
+                for virtual_id in paused:
+                    ledfx_panel.call(host, "PUT", f"/api/virtuals/{virtual_id}", {"active": False})
+            except Exception:
+                self.restore()
+                raise
+
+    def send(self, colors):
+        if self.sender is None:
+            return False, "LedFx volume display is not ready"
+        return self.sender.send_pixels(colors)
+
+    def restore(self):
+        if not self.host:
+            self.recover()
+            return
+        if time.monotonic() < self.retry_at:
+            return
+        if self.sender is not None:
+            ok, error = self.sender.release()
+            if not ok:
+                logging.warning("Could not release WLED volume display: %s", error)
+        try:
+            for virtual_id in self.paused_ids:
+                ledfx_panel.call(self.host, "PUT", f"/api/virtuals/{virtual_id}", {"active": True})
+        except Exception as exc:
+            self.retry_at = time.monotonic() + 5.0
+            loop_state["volume_light_error"] = f"Could not resume LedFx yet: {exc}"
+            logging.warning("Could not restore LedFx after volume display: %s", exc)
+            return
+        config.pop("volume_light_ledfx_restore", None)
+        save_config()
+        if self.sender is not None:
+            self.sender.close()
+        self.sender = None
+        self.host = None
+        self.target = None
+        self.paused_ids = []
+        self.retry_at = 0.0
+        loop_state.pop("volume_light_error", None)
+
+
+ledfx_volume_handoff = LedFxVolumeHandoff()
+
+
+def render_ledfx_volume(host: str, ip: str, led_count: int) -> bool:
+    """Show the queued bar only after LedFx has stopped sending to this strip."""
+    pulse = volume_light_state()
+    if pulse is None:
+        if ledfx_volume_handoff.host:
+            ledfx_volume_handoff.restore()
+            last_colors.clear()
+        else:
+            ledfx_volume_handoff.recover()
+        return False
+    try:
+        ledfx_volume_handoff.begin(host, ip, led_count)
+        level, blend, _ = pulse
+        frame = volume_light_frame([(0, 0, 0)] * led_count, level, blend)
+        ok, error = ledfx_volume_handoff.send(frame)
+        if not ok:
+            raise RuntimeError(error or "Could not show the volume bar")
+        last_colors[:] = frame
+        loop_state.pop("volume_light_error", None)
+        return True
+    except Exception as exc:
+        loop_state["volume_light_error"] = str(exc)
+        logging.warning("LedFx volume display unavailable: %s", exc)
+        ledfx_volume_handoff.restore()
+        return False
 
 
 def _schedule_config_save():
@@ -1207,7 +1346,7 @@ def stop_workers(keep_mode: str = None):
 
 def control_loop():
     """One thread, one active mode, one output path. Never crashes."""
-    global last_error, ddp, stats_cache, last_analysis, frame_stats
+    global last_error, ddp, off_volume_sender, stats_cache, last_analysis, frame_stats
     global perf_test_state, last_colors, _last_custom_payload, _last_power_sync
     global audio_capture, audio_analyzer, music_renderer, screen_capture
     global loop_state, _custom_transition, _custom_verify_at
@@ -1225,9 +1364,17 @@ def control_loop():
             power_on = bool(config.get("power_on", True))
             active = power_on and mode != "off"
             led_count = int(config.get("led_count", 8) or 8)
+            if active and off_volume_sender is not None:
+                off_volume_sender.release()
+                off_volume_sender.close()
+                off_volume_sender = None
+                _last_power_sync = None
 
             use_ledfx = active and mode == "music" and config.get("ledfx_enabled", False)
             panel_host = config.get("ledfx_panel_host") if use_ledfx else None
+            volume_host = (local_host(panel_host) if panel_host else ledfx_bridge.url) if use_ledfx else None
+            if ledfx_volume_handoff.host and ledfx_volume_handoff.host != volume_host:
+                ledfx_volume_handoff.restore()
             if ledfx_panel.host and ledfx_panel.host != panel_host:
                 stop_panel_owner()
                 last_mode = None
@@ -1247,12 +1394,14 @@ def control_loop():
                     ledfx_panel.check(panel_host)
                 except Exception as exc:
                     ledfx_panel.error = str(exc)
-                loop_state.update(mode="music",last_tick=time.time(),owner="ledfx",ledfx_host=panel_host)
+                showing_volume = render_ledfx_volume(panel_host, config.get("esp32_ip"), led_count)
+                loop_state.update(mode="music",last_tick=time.time(),owner="ledfx",
+                                  ledfx_host=panel_host,volume_light=showing_volume)
                 frame_stats["fps"] = 0
                 if audio_router.running:
                     last_analysis = router_analysis_status()
                 last_mode = None
-                stop_event.wait(.1)
+                stop_event.wait(.03 if showing_volume else .1)
                 continue
             if use_ledfx:
                 try:
@@ -1266,14 +1415,17 @@ def control_loop():
                         ledfx_bridge.enable(*target)
                         wled_power(True)
                     ledfx_bridge.check()
+                    showing_volume = render_ledfx_volume(ledfx_bridge.url, config.get("esp32_ip"), led_count)
                     if audio_router.running:
                         last_analysis = router_analysis_status()
                     frame_stats["fps"] = 0
-                    loop_state.update(mode="music", last_tick=time.time(), owner="ledfx")
+                    loop_state.update(mode="music", last_tick=time.time(), owner="ledfx",
+                                      volume_light=showing_volume)
                     last_mode = None
-                    stop_event.wait(.1)
+                    stop_event.wait(.03 if showing_volume else .1)
                     continue
                 except Exception as exc:
+                    ledfx_volume_handoff.restore()
                     ledfx_bridge.disable()
                     ledfx_bridge.error = str(exc)
                     config["ledfx_enabled"] = False
@@ -1291,6 +1443,30 @@ def control_loop():
 
             # ---------------------------------------------------- power off
             if not active:
+                pulse = volume_light_state()
+                if pulse is not None:
+                    if off_volume_sender is None:
+                        off_volume_sender = DDPController(config.get("esp32_ip"), led_count=led_count)
+                        off_volume_sender.send_pixels([(0, 0, 0)] * led_count)
+                        wled_power(True)
+                    level, blend, _ = pulse
+                    frame = volume_light_frame([(0, 0, 0)] * led_count, level, blend)
+                    ok, error = off_volume_sender.send_pixels(frame)
+                    if not ok:
+                        last_error = error
+                        loop_state["volume_light_error"] = error or "WLED did not accept the volume display"
+                    else:
+                        last_colors[:] = frame
+                        loop_state.pop("volume_light_error", None)
+                    loop_state["volume_light"] = True
+                    stop_event.wait(.03)
+                    continue
+                if off_volume_sender is not None:
+                    off_volume_sender.release()
+                    off_volume_sender.close()
+                    off_volume_sender = None
+                    _last_power_sync = None
+                    loop_state["volume_light"] = False
                 if _last_power_sync is not False:
                     if ddp is not None:
                         try:
@@ -1381,6 +1557,7 @@ def control_loop():
             pulse = volume_light_state()
             if pulse is not None:
                 level, blend, _ = pulse
+                loop_state["volume_light"] = True
                 if mode == "music":
                     # Keep the lighting capture current while the brief white
                     # response is shown; physical audio playback is untouched.
@@ -1393,12 +1570,17 @@ def control_loop():
                     volume_light_base += [(0, 0, 0)] * (led_count - len(volume_light_base))
                 volume_light_was_active = True
                 colors = volume_light_frame(volume_light_base, level, blend)
-                ddp.send_pixels(colors)
-                last_colors[:] = colors
+                ok, error = ddp.send_pixels(colors)
+                if ok:
+                    last_colors[:] = colors
+                    loop_state.pop("volume_light_error", None)
+                else:
+                    loop_state["volume_light_error"] = error or "WLED did not accept the volume display"
                 time.sleep(0.03)
                 continue
             if volume_light_was_active:
                 volume_light_was_active = False
+                loop_state["volume_light"] = False
                 if mode == "custom":
                     ddp.release()
                     _last_custom_payload = None
@@ -1900,6 +2082,8 @@ def api_ledfx_panel_proxy():
             (path == "/api/scenes" and method == "PUT" and (body or {}).get("action") in ("activate","deactivate")))
         if lighting_write and (ledfx_panel.host != host or loop_state.get("owner") != "ledfx"):
             raise PanelError("Choose Take control of lights before changing LedFx lighting.",409)
+        if lighting_write and ledfx_volume_handoff.host == host:
+            raise PanelError("The volume lights are finishing. Try that LedFx change again in a moment.",409)
         if method == "DELETE" and path == "/api/scenes":
             ledfx_panel.backup_scene(host, (body or {}).get("id"))
         result = ledfx_panel.call(host, method, path, body)
@@ -2677,7 +2861,13 @@ def _shutdown():
     """Hand the strip back to WLED when the controller exits."""
     try:
         stop_event.set()
+        if off_volume_sender is not None:
+            off_volume_sender.release()
+            off_volume_sender.close()
+            if not config.get("power_on") or config.get("mode") == "off":
+                wled_power(False)
         try:
+            ledfx_volume_handoff.restore()
             stop_panel_owner()
         except Exception:
             logging.exception("Could not release external LedFx lighting")

@@ -77,6 +77,19 @@ class PanelRoutesTests(unittest.TestCase):
             self.assertEqual(response.status_code,409)
             call.assert_not_called()
 
+    def test_light_write_waits_during_volume_handoff(self):
+        import app_v2 as app
+        host='http://127.0.0.1:8889'
+        with (patch.object(app.ledfx_volume_handoff,'host',host),
+              patch.object(app.ledfx_panel,'host',host),
+              patch.dict(app.loop_state,{'owner':'ledfx'}),
+              patch.object(app.ledfx_panel,'call') as call):
+            response=app.app.test_client().post('/api/ledfx-panel/proxy',json={
+                'host':host,'method':'PUT','path':'/api/virtuals/controller-music',
+                'data':{'active':False}})
+        self.assertEqual(response.status_code,409)
+        call.assert_not_called()
+
     def test_music_page_contains_integrated_studio(self):
         import app_v2 as app
         with app.app.test_client() as client:

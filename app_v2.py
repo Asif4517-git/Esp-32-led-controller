@@ -22,13 +22,14 @@ watchdog re-finds the strip (DHCP changes, power cycles) automatically.
 """
 
 import atexit
+import copy
 import json
 import logging
+import math
 import os
 import sys
 import threading
 import time
-import copy
 from pathlib import Path
 
 import requests
@@ -144,7 +145,7 @@ def show_volume_light(volume: float, muted: bool = False):
 
 
 def volume_light_state(now: float = None):
-    """Return white level, blend and pulse ID during the 1.1 s response."""
+    """Return Windows volume, blend and pulse ID during the 1.1 s response."""
     if not config.get("volume_light_enabled", True):
         return None
     with _volume_light_lock:
@@ -154,7 +155,15 @@ def volume_light_state(now: float = None):
         return None
     fade_in = smoothstep(age / 0.12)
     fade_out = smoothstep((1.1 - age) / 0.35)
-    return round(255 * level / 100.0), min(fade_in, fade_out), started
+    return level, min(fade_in, fade_out), started
+
+
+def volume_light_frame(base_colors, volume: float, blend: float):
+    """Turn volume into a left-to-right white LED count, then fade the frame."""
+    count = len(base_colors)
+    lit = math.ceil(max(0.0, min(100.0, float(volume))) * count / 100.0)
+    return [lerp_rgb(base, (255, 255, 255) if i < lit else (0, 0, 0), blend)
+            for i, base in enumerate(base_colors)]
 
 
 def _schedule_config_save():
@@ -1209,7 +1218,6 @@ def control_loop():
     last_mode = None
     volume_light_was_active = False
     volume_light_base = []
-    custom_pulse_id = None
 
     while not stop_event.is_set():
         try:
@@ -1372,7 +1380,7 @@ def control_loop():
             # only queues a pulse, so it cannot race WLED or the DDP renderer.
             pulse = volume_light_state()
             if pulse is not None:
-                white, blend, pulse_id = pulse
+                level, blend, _ = pulse
                 if mode == "music":
                     # Keep the lighting capture current while the brief white
                     # response is shown; physical audio playback is untouched.
@@ -1384,27 +1392,15 @@ def control_loop():
                     volume_light_base = list(last_colors[:led_count])
                     volume_light_base += [(0, 0, 0)] * (led_count - len(volume_light_base))
                 volume_light_was_active = True
-                if mode == "custom":
-                    if custom_pulse_id != pulse_id:
-                        ok, err = wled_post({"on": True, "bri": 255, "transition": 2,
-                            "seg": [{"fx": 0, "col": [[white, white, white], [0, 0, 0], [0, 0, 0]]}]})
-                        if ok:
-                            custom_pulse_id = pulse_id
-                            last_colors[:] = [(white, white, white)] * led_count
-                        else:
-                            last_error = err
-                    time.sleep(0.06)
-                else:
-                    target = (white, white, white)
-                    colors = [lerp_rgb(base, target, blend) for base in volume_light_base]
-                    ddp.send_pixels(colors)
-                    last_colors[:] = colors
-                    time.sleep(0.03)
+                colors = volume_light_frame(volume_light_base, level, blend)
+                ddp.send_pixels(colors)
+                last_colors[:] = colors
+                time.sleep(0.03)
                 continue
             if volume_light_was_active:
                 volume_light_was_active = False
-                custom_pulse_id = None
                 if mode == "custom":
+                    ddp.release()
                     _last_custom_payload = None
                     _custom_transition = 4
                 else:

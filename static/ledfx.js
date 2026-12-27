@@ -107,12 +107,23 @@ async function lfLoadPresets(id,type){
 function lfAudio(){
     lfClear('audio:');lf('lfAudioFields').replaceChildren();
     const choices=LFX.audio.devices||{},wrap=lfNode('div',undefined,'lf-setting wide'),label=lfNode('label','Audio input'),select=lfNode('select');select.id='lfAudioDevice';label.htmlFor=select.id;
+    if(LFX.audio.controller_follow_windows!==undefined){
+        const option=lfNode('option','Follow Windows playback');
+        option.value='windows-default';select.append(option);
+    }
     for(const[id,name]of Object.entries(choices)){const o=lfNode('option',name);o.value=id;select.append(o);}wrap.append(label,select);lf('lfAudioFields').append(wrap);
-    lfBind('audio:device',select,()=>LFX.audio.active_device_index,v=>select.value=String(v));
-    select.addEventListener('change',()=>{const index=Number(select.value);lfSchedule('audio:device',host=>lfRpc(host,'PUT','/api/audio/devices',{audio_device:index}),false,0);});
+    lfBind('audio:device',select,()=>LFX.audio.controller_follow_windows?'windows-default':LFX.audio.active_device_index,v=>select.value=String(v));
+    select.addEventListener('change',()=>{
+        const device=select.value==='windows-default'?select.value:Number(select.value);
+        lfAction(select,'audio:device',host=>lfRpc(host,'PUT','/api/audio/devices',{audio_device:device}),false);
+    });
     const schema=LFX.schemas.audio?.schema||{};
     for(const name of ['delay_ms','min_volume']){const definition=schema.properties?.[name];if(!definition)continue;const key=`audio:${name}`;const c=lfField(key,name,definition,schema,()=>LFX.config.audio?.[name],value=>lfSchedule(key,host=>lfRpc(host,'PUT','/api/config',{audio:{[name]:value}}),false));if(c)lf('lfAudioFields').append(c);}
-    lf('lfAudioNote').textContent=Object.keys(choices).length?'Select CABLE Output to use the same music source as your dual sound router.':'LedFx reports no audio inputs. Check Windows audio devices.';
+}
+function lfAudioStatus(){
+    const audio=LFX.audio;
+    lf('lfAudioNote').textContent=audio.controller_audio_error||
+        (audio.active_device_name?`Listening to ${audio.active_device_name}.`:'Select the input that carries your music.');
 }
 function lfScenes(){
     const signature=JSON.stringify(LFX.scenes);if(lf('lfScenes').dataset.signature===signature||lf('lfScenes').contains(document.activeElement))return;lf('lfScenes').dataset.signature=signature;lf('lfScenes').replaceChildren();
@@ -130,11 +141,12 @@ async function lfRefresh(duringConnect=false){
     try{
         const [virtuals,devices,scenes,audio,config]=await Promise.all(['/api/virtuals','/api/devices','/api/scenes','/api/audio/devices','/api/config'].map(path=>lfRpc(host,'GET',path)));
         if(epoch!==LFX.epoch||revision!==LFX.revision)return;
-        const audioInventoryChanged=JSON.stringify(LFX.audio.devices)!==JSON.stringify(audio.devices);
+        const audioInventoryChanged=JSON.stringify(LFX.audio.devices)!==JSON.stringify(audio.devices)||
+            (LFX.audio.controller_follow_windows===undefined)!==(audio.controller_follow_windows===undefined);
         LFX.virtuals=virtuals.virtuals||{};LFX.devices=devices.devices||{};LFX.scenes=scenes.scenes||{};LFX.audio=audio;LFX.config=config;LFX.paused=!!virtuals.paused;
         if(!LFX.virtuals[LFX.selected])LFX.selected=Object.keys(LFX.virtuals)[0]||null;
         lfOnline(true);lf('lfWorkspace').hidden=false;lf('lfPause').textContent=LFX.paused?'Resume all lights':'Pause all lights';
-        lfVirtualList();lfEditor();lfScenes();if(audioInventoryChanged)lfAudio();lfSync();lfPaletteSync();lf('lfUpdated').textContent=`Synced ${new Date().toLocaleTimeString()} · updates every 2s`;
+        lfVirtualList();lfEditor();lfScenes();if(audioInventoryChanged)lfAudio();lfAudioStatus();lfSync();lfPaletteSync();lf('lfUpdated').textContent=`Synced ${new Date().toLocaleTimeString()} · updates every 2s`;
     }catch(error){if(epoch===LFX.epoch){lfOnline(false);lfMessage(error.message,true);}}finally{LFX.busy=false;}
 }
 async function lfConnect(host=lf('lfHost').value){

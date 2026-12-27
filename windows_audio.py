@@ -189,6 +189,11 @@ class WindowsAudioController:
             item["error"] = str(exc)
         return item
 
+    def default_output_name(self) -> Optional[str]:
+        with self._lock, _com_scope():
+            device = AudioUtilities.GetSpeakers()
+            return str(device.FriendlyName) if device and device.FriendlyName else None
+
     def list_outputs(self, include_inactive: bool = False) -> Dict[str, Any]:
         with self._lock:
             try:

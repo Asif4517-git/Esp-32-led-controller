@@ -692,6 +692,7 @@ DEFAULT_CONFIG = {
     "ledfx_enabled": False,
     "ledfx_panel_host": "",
     "ledfx_panel_managed": False,
+    "ledfx_follow_windows_audio": True,
     "music_color_palette": "default",
     "music_color_from": [0, 120, 255],
     "music_color_to": [255, 40, 80],
@@ -1344,6 +1345,12 @@ def stop_workers(keep_mode: str = None):
             screen_capture = None
 
 
+def follow_managed_ledfx_audio():
+    with ledfx_bridge.lock:
+        ledfx_bridge.follow_windows_audio(
+            windows_audio.default_output_name, config.get("ledfx_follow_windows_audio", True))
+
+
 def control_loop():
     """One thread, one active mode, one output path. Never crashes."""
     global last_error, ddp, off_volume_sender, stats_cache, last_analysis, frame_stats
@@ -1392,6 +1399,8 @@ def control_loop():
                         ledfx_bridge.start()
                         ledfx_bridge.active = True
                     ledfx_panel.check(panel_host)
+                    if panel_host == ledfx_bridge.url and ledfx_bridge.active:
+                        follow_managed_ledfx_audio()
                 except Exception as exc:
                     ledfx_panel.error = str(exc)
                 showing_volume = render_ledfx_volume(panel_host, config.get("esp32_ip"), led_count)
@@ -1412,9 +1421,12 @@ def control_loop():
                         stop_workers()
                         if ddp is not None:
                             ddp.release()
-                        ledfx_bridge.enable(*target)
+                        follow_windows = config.get("ledfx_follow_windows_audio", True)
+                        output_name = windows_audio.default_output_name() if follow_windows else None
+                        ledfx_bridge.enable(*target, output_name=output_name, follow_windows=follow_windows)
                         wled_power(True)
                     ledfx_bridge.check()
+                    follow_managed_ledfx_audio()
                     showing_volume = render_ledfx_volume(ledfx_bridge.url, config.get("esp32_ip"), led_count)
                     if audio_router.running:
                         last_analysis = router_analysis_status()
@@ -2058,7 +2070,10 @@ def stop_panel_owner():
 
 def ledfx_lighting_status():
     if ledfx_panel.host:
-        return dict(ledfx_bridge.status(),active=True,url=ledfx_panel.host,error=ledfx_panel.error,external=ledfx_panel.host!=ledfx_bridge.url)
+        external = ledfx_panel.host != ledfx_bridge.url
+        audio_error = None if external else ledfx_bridge.audio_error
+        return dict(ledfx_bridge.status(), active=True, url=ledfx_panel.host,
+                    error=ledfx_panel.error or audio_error, external=external)
     return ledfx_bridge.status()
 
 
@@ -2086,12 +2101,32 @@ def api_ledfx_panel_proxy():
             raise PanelError("The volume lights are finishing. Try that LedFx change again in a moment.",409)
         if method == "DELETE" and path == "/api/scenes":
             ledfx_panel.backup_scene(host, (body or {}).get("id"))
+        if host == ledfx_bridge.url and ledfx_bridge.active and path == "/api/audio/devices":
+            with ledfx_bridge.lock:
+                if method == "PUT":
+                    follow_windows = (body or {}).get("audio_device") == "windows-default"
+                    if follow_windows:
+                        ledfx_bridge.select_windows_audio(windows_audio.default_output_name())
+                        result = {"status": "success"}
+                    else:
+                        result = ledfx_panel.call(host, method, path, body)
+                    config["ledfx_follow_windows_audio"] = follow_windows
+                    ledfx_bridge.audio_error = None
+                    save_config()
+                    return jsonify(result)
+                if method == "GET":
+                    result = ledfx_panel.call(host, method, path)
+                    result["controller_follow_windows"] = config.get("ledfx_follow_windows_audio", True)
+                    result["controller_audio_error"] = ledfx_bridge.audio_error
+                    return jsonify(result)
         result = ledfx_panel.call(host, method, path, body)
         return jsonify(result)
     except PanelError as exc:
         return jsonify(error=str(exc)), exc.status
     except (ValueError, TypeError) as exc:
         return jsonify(error=str(exc)), 400
+    except (RuntimeError, requests.RequestException) as exc:
+        return jsonify(error=str(exc)), 502
 
 
 @app.route("/api/ledfx-panel/claim", methods=["POST"])

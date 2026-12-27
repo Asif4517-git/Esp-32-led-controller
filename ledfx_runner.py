@@ -1,10 +1,33 @@
 """Exit LedFx if its owning controller exits, including forced termination."""
 import os
+from pathlib import Path
 import runpy
 import sys
 import threading
 import time
 import psutil
+
+
+def load_windows_loopback():
+    """Load LedFx's bundled loopback driver only in its own process."""
+    if sys.platform != "win32":
+        return
+    import ctypes.util
+
+    source = Path(__file__).resolve().parent / "LedFx-main" / "LedFx-main"
+    library = source / "loopback" / "libportaudio64bit.dll"
+    if not library.is_file():
+        return
+    find_library = ctypes.util.find_library
+
+    def find_with_loopback(name):
+        return str(library) if name == "portaudio" else find_library(name)
+
+    ctypes.util.find_library = find_with_loopback
+    try:
+        import sounddevice  # Opens PortAudio while the bundled library is selected.
+    finally:
+        ctypes.util.find_library = find_library
 
 
 def main():
@@ -19,6 +42,7 @@ def main():
             except psutil.Error:
                 os._exit(0)
     threading.Thread(target=watch, daemon=True).start()
+    load_windows_loopback()
     # Extend the real Spectrum renderer before schemas and saved effects load.
     from ledfx_spectrum import install
     install()

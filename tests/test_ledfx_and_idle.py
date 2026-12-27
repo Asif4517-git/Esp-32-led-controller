@@ -55,6 +55,27 @@ class LedFxTests(unittest.TestCase):
             self.assertEqual(request.call_count,1)
             self.assertFalse(bridge.active)
 
+    def test_follow_windows_selects_only_the_playing_outputs_loopback(self):
+        bridge = LedFxBridge(Path.cwd())
+        front = "Realtek HD Audio 2nd output (Realtek(R) Audio)"
+        cable = "CABLE Input (VB-Audio Virtual Cable)"
+        inputs = {"devices": {
+            "1": "Windows WASAPI: Stereo Mix",
+            "9": "Windows WASAPI: CABLE Output (VB-Audio Virtual Cable)",
+            "12": "Windows WASAPI: Speakers (Realtek(R) Audio) [Loopback]",
+            "14": f"Windows WASAPI: {front} [Loopback]",
+        }, "active_device_index": 9, "active_device_name": "Windows WASAPI: CABLE Output (VB-Audio Virtual Cable)"}
+        with patch.object(bridge, "request", return_value=inputs) as request:
+            bridge.select_windows_audio(front)
+            request.assert_called_with("PUT", "/api/audio/devices", {"audio_device": 14})
+            request.reset_mock()
+            bridge.select_windows_audio(cable)
+            request.assert_called_once_with("GET", "/api/audio/devices")
+            request.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "cannot listen to"):
+                bridge.select_windows_audio("Disconnected speakers")
+            request.assert_called_once_with("GET", "/api/audio/devices")
+
     def test_disable_terminates_owned_process_even_if_http_stop_fails(self):
         bridge=LedFxBridge(Path.cwd());bridge.process=MagicMock();process=bridge.process
         process.poll.return_value=None;bridge.active=True;bridge.virtual_id="v"
@@ -71,8 +92,8 @@ class LedFxTests(unittest.TestCase):
         bridge=MagicMock();bridge.active=False
         order=[]
         ddp=MagicMock();ddp.release.side_effect=lambda:order.append("release")
-        bridge.enable.side_effect=lambda *args:order.append("enable")
-        with patch.object(app,"config",config),patch.object(app,"stop_event",stop),patch.object(app,"ledfx_bridge",bridge),patch.object(app,"ddp",ddp),patch.object(app,"stop_workers"),patch.object(app,"wled_power"):
+        bridge.enable.side_effect=lambda *args, **kwargs:order.append("enable")
+        with patch.object(app,"config",config),patch.object(app,"stop_event",stop),patch.object(app,"ledfx_bridge",bridge),patch.object(app,"ddp",ddp),patch.object(app,"stop_workers"),patch.object(app,"wled_power"),patch.object(app,"save_config"),patch.object(app.windows_audio,"default_output_name",return_value="Speakers"):
             app.control_loop()
         self.assertEqual(order,["release","enable"])
         ddp.send_pixels.assert_not_called()

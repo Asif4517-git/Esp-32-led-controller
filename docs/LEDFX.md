@@ -89,9 +89,12 @@ use LedFx's preview for its actual animation.
 
 The supplied source is LedFx 2.2.0 in `LedFx-main/LedFx-main`. Its own audio
 analysis, beat detection and effects feed DDP to the existing WLED strip.
-It reads CABLE Output through shared WASAPI; it never plays audio or selects
-a physical speaker/microphone as a fallback. Device indices are resolved
-again by name when starting. The audio router still controls both speakers.
+In **Follow Windows playback**, it reads CABLE Output when Windows plays into
+VB-Cable and listens to the current playback output directly when Windows uses
+a physical device. The managed runner loads the loopback library from the
+supplied LedFx source. It resolves audio inputs by name and checks for Windows
+output changes while running. The **Audio input** menu also supports manual
+selection. The audio router still controls both speakers in Dual mode.
 The runner exits if its owning controller dies, preventing orphaned senders.
 An unexpected LedFx exit returns lighting to the controller and shows an error.
 

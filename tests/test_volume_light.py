@@ -11,8 +11,9 @@ class VolumeLightTests(unittest.TestCase):
         self.saved_config = app_v2.config
         app_v2.config = copy.deepcopy(app_v2.DEFAULT_CONFIG)
         app_v2.config.update(mode="performance", power_on=True)
-        with app_v2._volume_light_lock:
-            app_v2._volume_light.update(started=0.0, level=0.0)
+        animation = patch.object(app_v2, "_volume_light", app_v2.VolumeLightAnimation())
+        animation.start()
+        self.addCleanup(animation.stop)
 
     def tearDown(self):
         app_v2.config = self.saved_config
@@ -20,30 +21,54 @@ class VolumeLightTests(unittest.TestCase):
     def test_volume_controls_white_led_count_and_pulse_returns_to_mode(self):
         with patch.object(app_v2.time, "monotonic", return_value=100.0):
             app_v2.show_volume_light(40)
-        level, blend, _ = app_v2.volume_light_state(100.2)
-        self.assertEqual(level, 40)
+        fill, blend = app_v2.volume_light_state(100.2)
+        self.assertEqual(fill, 4)
         self.assertAlmostEqual(blend, 1.0)
         self.assertIsNone(app_v2.volume_light_state(101.11))
 
         with patch.object(app_v2.time, "monotonic", return_value=102.0):
             app_v2.show_volume_light(100)
-        self.assertEqual(app_v2.volume_light_state(102.2)[0], 100)
+        self.assertEqual(app_v2.volume_light_state(102.2)[0], 8)
 
     def test_eight_led_bar_uses_count_not_brightness(self):
         base = [(10, 20, 30)] * 8
         off = (0, 0, 0)
         white = (255, 255, 255)
         self.assertEqual(app_v2.volume_light_frame(base, 0, 1), [off] * 8)
-        self.assertEqual(app_v2.volume_light_frame(base, 12.5, 1), [white] + [off] * 7)
-        self.assertEqual(app_v2.volume_light_frame(base, 12.6, 1), [white] * 2 + [off] * 6)
-        self.assertEqual(app_v2.volume_light_frame(base, 50, 1), [white] * 4 + [off] * 4)
-        self.assertEqual(app_v2.volume_light_frame(base, 100, 1), [white] * 8)
-        self.assertEqual(app_v2.volume_light_frame(base, 50, 0), base)
+        self.assertEqual(app_v2.volume_light_frame(base, 1, 1), [white] + [off] * 7)
+        self.assertEqual(app_v2.volume_light_frame(base, 2, 1), [white] * 2 + [off] * 6)
+        self.assertEqual(app_v2.volume_light_frame(base, 4, 1), [white] * 4 + [off] * 4)
+        self.assertEqual(app_v2.volume_light_frame(base, 8, 1), [white] * 8)
+        self.assertEqual(app_v2.volume_light_frame(base, 4, 0), base)
+
+    def test_repeated_volume_events_keep_the_bar_lit_and_only_fade_the_edge(self):
+        animation = app_v2.VolumeLightAnimation()
+        animation.update(2, 10.0)
+        animation.update(2, 10.06)
+        self.assertAlmostEqual(animation.sample(10.12)[1], 1)
+
+        animation.update(3, 10.14)
+        fill, opacity = animation.sample(10.20)
+        frame = app_v2.volume_light_frame([(0, 0, 0)] * 8, fill, opacity)
+        self.assertEqual(frame[:2], [(255, 255, 255)] * 2)
+        self.assertTrue(0 < frame[2][0] < 255)
+        self.assertEqual(frame[3:], [(0, 0, 0)] * 5)
+
+        # Reverse direction mid-transition without a discontinuity.
+        animation.update(2, 10.20)
+        self.assertEqual(animation.sample(10.20), (fill, opacity))
+        self.assertEqual(animation.sample(10.33), (2, 1))
+
+        # A new change during fade-out continues from the visible brightness.
+        before = animation.sample(11.1)
+        animation.update(3, 11.1)
+        self.assertEqual(animation.sample(11.1), before)
+        self.assertEqual(animation.sample(11.24), (3, 1))
 
     def test_ddp_packet_contains_four_white_pixels_at_half_volume(self):
         controller = DDPController("127.0.0.1", led_count=8)
         controller._sock = MagicMock()
-        frame = app_v2.volume_light_frame([(0, 0, 0)] * 8, 50, 1)
+        frame = app_v2.volume_light_frame([(0, 0, 0)] * 8, 4, 1)
         self.assertEqual(controller.send_pixels(frame), (True, None))
         packet = controller._sock.sendto.call_args.args[0]
         self.assertEqual(packet[10:], bytes([255] * 12 + [0] * 12))
@@ -58,11 +83,11 @@ class VolumeLightTests(unittest.TestCase):
         app_v2.config.update(mode="music", ledfx_enabled=True)
         with patch.object(app_v2.time, "monotonic", return_value=201.0):
             app_v2.show_volume_light(100)
-        self.assertEqual(app_v2.volume_light_state(201.2)[0], 100)
+        self.assertEqual(app_v2.volume_light_state(201.2)[0], 8)
         app_v2.config.update(mode="off", power_on=False)
         with patch.object(app_v2.time, "monotonic", return_value=202.0):
             app_v2.show_volume_light(50)
-        self.assertEqual(app_v2.volume_light_state(202.2)[0], 50)
+        self.assertEqual(app_v2.volume_light_state(202.2)[0], 4)
 
     def test_ledfx_handoff_pauses_only_matching_virtual_then_restores_it(self):
         calls = []
@@ -109,7 +134,7 @@ class VolumeLightTests(unittest.TestCase):
         bridge = MagicMock()
         bridge.active = False
         with (patch.object(app_v2, "stop_event", stop),
-              patch.object(app_v2, "volume_light_state", side_effect=[(50, 1, 1.0), None]),
+              patch.object(app_v2, "volume_light_state", side_effect=[(4, 1), None]),
               patch.object(app_v2, "DDPController", return_value=sender),
               patch.object(app_v2, "ledfx_panel", panel),
               patch.object(app_v2, "ledfx_bridge", bridge),
@@ -130,7 +155,7 @@ class VolumeLightTests(unittest.TestCase):
             app_v2._on_windows_master_change(.25, False, .2, external=False)
             self.assertIsNone(app_v2.volume_light_state(300.2))
             app_v2._on_windows_master_change(.75, False, .6, external=True)
-        self.assertEqual(app_v2.volume_light_state(300.2)[0], 75)
+        self.assertEqual(app_v2.volume_light_state(300.2)[0], 6)
 
 
 if __name__ == "__main__":

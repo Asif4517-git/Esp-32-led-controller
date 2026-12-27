@@ -132,38 +132,82 @@ owns_audio_session = False
 _master_save_timer: threading.Timer = None
 _master_save_lock = threading.Lock()
 _volume_light_lock = threading.Lock()
-_volume_light = {"started": 0.0, "level": 0.0}
+VOLUME_LIGHT_FRAME_INTERVAL = 1 / 60
+
+
+class VolumeLightAnimation:
+    attack = 0.12
+    release = 0.35
+    duration = 1.1
+
+    def __init__(self):
+        self.last_change = None
+        self.fade_started = 0.0
+        self.fade_from = 0.0
+        self.fill_started = 0.0
+        self.fill_from = 0.0
+        self.target = 0
+
+    def sample(self, now):
+        if self.last_change is None or now - self.last_change >= self.duration:
+            return None
+        fade_in = smoothstep((now - self.fade_started) / self.attack)
+        fade_out = smoothstep((self.last_change + self.duration - now) / self.release)
+        opacity = min(self.fade_from + (1 - self.fade_from) * fade_in, fade_out)
+        progress = smoothstep((now - self.fill_started) / self.attack)
+        fill = self.fill_from + (self.target - self.fill_from) * progress
+        return fill, opacity
+
+    def update(self, lit, now):
+        current = self.sample(now)
+        if current is None:
+            self.fade_from = 0.0
+            self.fade_started = now
+            self.fill_from = lit
+            self.fill_started = now
+        else:
+            fill, opacity = current
+            # Extend the hold while the volume changes. Only restart the fade
+            # if the bar was already fading out, and continue from that level.
+            if now - self.last_change >= self.duration - self.release:
+                self.fade_from = opacity
+                self.fade_started = now
+            if lit != self.target:
+                self.fill_from = fill
+                self.fill_started = now
+        self.target = lit
+        self.last_change = now
+
+
+_volume_light = VolumeLightAnimation()
 
 
 def show_volume_light(volume: float, muted: bool = False):
     """Queue a visual pulse; only the lighting loop may write to WLED."""
     if not config.get("volume_light_enabled", True):
         return
+    count = max(1, int(config.get("led_count", 8) or 8))
+    percent = 0.0 if muted else max(0.0, min(100.0, float(volume)))
+    lit = math.ceil(percent * count / 100.0)
     with _volume_light_lock:
-        _volume_light["started"] = time.monotonic()
-        _volume_light["level"] = 0.0 if muted else max(0.0, min(100.0, float(volume)))
+        _volume_light.update(lit, time.monotonic())
 
 
 def volume_light_state(now: float = None):
-    """Return Windows volume, blend and pulse ID during the 1.1 s response."""
+    """Return the current LED fill and overlay opacity."""
     if not config.get("volume_light_enabled", True):
         return None
     with _volume_light_lock:
-        started, level = _volume_light["started"], _volume_light["level"]
-    age = (time.monotonic() if now is None else now) - started
-    if started <= 0 or age < 0 or age >= 1.1:
-        return None
-    fade_in = smoothstep(age / 0.12)
-    fade_out = smoothstep((1.1 - age) / 0.35)
-    return level, min(fade_in, fade_out), started
+        return _volume_light.sample(time.monotonic() if now is None else now)
 
 
-def volume_light_frame(base_colors, volume: float, blend: float):
-    """Turn volume into a left-to-right white LED count, then fade the frame."""
-    count = len(base_colors)
-    lit = math.ceil(max(0.0, min(100.0, float(volume))) * count / 100.0)
-    return [lerp_rgb(base, (255, 255, 255) if i < lit else (0, 0, 0), blend)
-            for i, base in enumerate(base_colors)]
+def volume_light_frame(base_colors, fill: float, blend: float):
+    """Fade the moving edge of the white bar while its filled LEDs stay white."""
+    colors = []
+    for i, base in enumerate(base_colors):
+        white = round(255 * clamp01(fill - i))
+        colors.append(lerp_rgb(base, (white, white, white), blend))
+    return colors
 
 
 class LedFxVolumeHandoff:
@@ -280,8 +324,7 @@ ledfx_volume_handoff = LedFxVolumeHandoff()
 
 def render_ledfx_volume(host: str, ip: str, led_count: int) -> bool:
     """Show the queued bar only after LedFx has stopped sending to this strip."""
-    pulse = volume_light_state()
-    if pulse is None:
+    if volume_light_state() is None:
         if ledfx_volume_handoff.host:
             ledfx_volume_handoff.restore()
             last_colors.clear()
@@ -290,8 +333,13 @@ def render_ledfx_volume(host: str, ip: str, led_count: int) -> bool:
         return False
     try:
         ledfx_volume_handoff.begin(host, ip, led_count)
-        level, blend, _ = pulse
-        frame = volume_light_frame([(0, 0, 0)] * led_count, level, blend)
+        pulse = volume_light_state()
+        if pulse is None:
+            ledfx_volume_handoff.restore()
+            last_colors.clear()
+            return False
+        fill, blend = pulse
+        frame = volume_light_frame([(0, 0, 0)] * led_count, fill, blend)
         ok, error = ledfx_volume_handoff.send(frame)
         if not ok:
             raise RuntimeError(error or "Could not show the volume bar")
@@ -1410,7 +1458,7 @@ def control_loop():
                 if audio_router.running:
                     last_analysis = router_analysis_status()
                 last_mode = None
-                stop_event.wait(.03 if showing_volume else .1)
+                stop_event.wait(VOLUME_LIGHT_FRAME_INTERVAL if showing_volume else 0.1)
                 continue
             if use_ledfx:
                 try:
@@ -1434,7 +1482,7 @@ def control_loop():
                     loop_state.update(mode="music", last_tick=time.time(), owner="ledfx",
                                       volume_light=showing_volume)
                     last_mode = None
-                    stop_event.wait(.03 if showing_volume else .1)
+                    stop_event.wait(VOLUME_LIGHT_FRAME_INTERVAL if showing_volume else 0.1)
                     continue
                 except Exception as exc:
                     ledfx_volume_handoff.restore()
@@ -1461,8 +1509,8 @@ def control_loop():
                         off_volume_sender = DDPController(config.get("esp32_ip"), led_count=led_count)
                         off_volume_sender.send_pixels([(0, 0, 0)] * led_count)
                         wled_power(True)
-                    level, blend, _ = pulse
-                    frame = volume_light_frame([(0, 0, 0)] * led_count, level, blend)
+                    fill, blend = pulse
+                    frame = volume_light_frame([(0, 0, 0)] * led_count, fill, blend)
                     ok, error = off_volume_sender.send_pixels(frame)
                     if not ok:
                         last_error = error
@@ -1471,7 +1519,7 @@ def control_loop():
                         last_colors[:] = frame
                         loop_state.pop("volume_light_error", None)
                     loop_state["volume_light"] = True
-                    stop_event.wait(.03)
+                    stop_event.wait(VOLUME_LIGHT_FRAME_INTERVAL)
                     continue
                 if off_volume_sender is not None:
                     off_volume_sender.release()
@@ -1568,7 +1616,7 @@ def control_loop():
             # only queues a pulse, so it cannot race WLED or the DDP renderer.
             pulse = volume_light_state()
             if pulse is not None:
-                level, blend, _ = pulse
+                fill, blend = pulse
                 loop_state["volume_light"] = True
                 if mode == "music":
                     # Keep the lighting capture current while the brief white
@@ -1581,14 +1629,14 @@ def control_loop():
                     volume_light_base = list(last_colors[:led_count])
                     volume_light_base += [(0, 0, 0)] * (led_count - len(volume_light_base))
                 volume_light_was_active = True
-                colors = volume_light_frame(volume_light_base, level, blend)
+                colors = volume_light_frame(volume_light_base, fill, blend)
                 ok, error = ddp.send_pixels(colors)
                 if ok:
                     last_colors[:] = colors
                     loop_state.pop("volume_light_error", None)
                 else:
                     loop_state["volume_light_error"] = error or "WLED did not accept the volume display"
-                time.sleep(0.03)
+                stop_event.wait(VOLUME_LIGHT_FRAME_INTERVAL)
                 continue
             if volume_light_was_active:
                 volume_light_was_active = False

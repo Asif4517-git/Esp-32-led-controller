@@ -85,6 +85,7 @@ function lfEditor(force=false){
     if(!force&&LFX.editorKey===key)return;LFX.editorKey=key;lfClear('effect:');lfClear('output:');
     const meta=LFX.schemas.effects?.[type],schema=meta?.schema||{},unsupported=[];lf('lfEffectFields').replaceChildren();lf('lfAdvancedFields').replaceChildren();
     for(const[name,definition]of Object.entries(schema.properties||{})){
+        if(name==='controller_palette')continue;
         if(meta.hidden_keys?.includes(name)||meta.permitted_keys?.length&&!meta.permitted_keys.includes(name))continue;
         const fieldKey=`effect:${id}:${type}:${name}`;
         const control=lfField(fieldKey,name,definition,schema,()=>LFX.virtuals[id]?.effect?.config?.[name],value=>{const patch={[name]:value};lfSchedule(fieldKey,host=>lfRpc(host,'PUT',`/api/virtuals/${encodeURIComponent(id)}/effects`,{type,config:patch}));});
@@ -181,7 +182,7 @@ function lfInit(){
     lf('lfReturn').addEventListener('click',e=>lfAction(e.target,'return',async()=>{await apiPost('/api/ledfx',{enabled:false});LFX.owned=null;lfMessage('Returning the strip to the controller effects.');},false));
     lf('lfPause').addEventListener('click',e=>lfAction(e.target,'global:pause',host=>lfRpc(host,'PUT','/api/virtuals')));
     lf('lfBrightness').addEventListener('input',e=>{const value=Number(e.target.value);lf('lfBrightnessValue').textContent=`${Math.round(value*100)}%`;lfSchedule('global:brightness',host=>lfRpc(host,'PUT','/api/config',{global_brightness:value}));});
-    lf('lfEffect').addEventListener('change',async e=>{const id=LFX.selected,type=e.target.value;if(!id||!type)return;const key=`effect-type:${id}`;lf('lfEffectFields').inert=true;lf('lfAdvancedFields').inert=true;await lfAction(e.target,key,host=>lfRpc(host,'POST',`/api/virtuals/${encodeURIComponent(id)}/effects`,{type,config:{}}));LFX.editorKey=null;await lfRefresh();lf('lfEffectFields').inert=false;lf('lfAdvancedFields').inert=false;});
+    lf('lfEffect').addEventListener('change',async e=>{const id=LFX.selected,type=e.target.value;if(!id||!type)return;const key=`effect-type:${id}`;lf('lfEffectFields').inert=true;lf('lfAdvancedFields').inert=true;await lfAction(e.target,key,host=>lfRpc(host,'POST',`/api/virtuals/${encodeURIComponent(id)}/effects`,{type}));LFX.editorKey=null;await lfRefresh();lf('lfEffectFields').inert=false;lf('lfAdvancedFields').inert=false;});
     lf('lfPreset').addEventListener('change',async e=>{const id=LFX.selected,type=LFX.virtuals[id]?.effect?.type,preset=LFX.activePresets[e.target.value];if(!type||!preset)return;await lfAction(e.target,`effect-type:${id}`,host=>lfRpc(host,'POST',`/api/virtuals/${encodeURIComponent(id)}/effects`,{type,config:preset.config}));LFX.editorKey=null;await lfRefresh();});
     lf('lfResetEffect').addEventListener('click',async e=>{const id=LFX.selected,type=LFX.virtuals[id]?.effect?.type;if(!type)return;await lfAction(e.target,`effect-type:${id}`,host=>lfRpc(host,'POST',`/api/virtuals/${encodeURIComponent(id)}/effects`,{type,config:{}}));LFX.editorKey=null;await lfRefresh();});
     lf('lfSceneSave').addEventListener('click',e=>{const name=lf('lfSceneName').value.trim();if(!name){lf('lfSceneName').focus();return;}lfAction(e.target,'scene:save',async host=>{await lfRpc(host,'POST','/api/scenes',{name,snapshot:true});lf('lfSceneName').value='';},false);});

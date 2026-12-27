@@ -43,9 +43,11 @@ def main():
                 os._exit(0)
     threading.Thread(target=watch, daemon=True).start()
     load_windows_loopback()
-    # Extend the real Spectrum renderer before schemas and saved effects load.
-    from ledfx_spectrum import install
-    install()
+    # Load the extensions before LedFx reads effect schemas and saved settings.
+    from ledfx_palettes import install as install_palettes
+    from ledfx_spectrum import install as install_spectrum
+    install_spectrum()
+    install_palettes()
     sys.argv = ["ledfx"] + sys.argv[2:]
     runpy.run_module("ledfx", run_name="__main__")
 

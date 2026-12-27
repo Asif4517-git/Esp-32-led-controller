@@ -49,7 +49,7 @@ def install():
         self._controller_palette_key = None
 
     def render(self):
-        if not self.config.palette_enabled:
+        if not self.config.palette_enabled or getattr(self.config, "controller_palette", None):
             return original_render(self)
         # Retain Spectrum's existing per-pixel envelope, including its transient
         # and decay filters. Only replace hue; silence still produces zero LEDs.

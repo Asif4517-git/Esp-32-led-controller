@@ -358,7 +358,7 @@ class RainbowAudioRenderer(MusicRenderer):
         for i in range(self.led_count):
             t = (self._hue + i / self.led_count) % 1.0
             brightness = 0.2 + bass * 0.8
-            c = gradient(PALETTES["default"], t)
+            c = self.palette_rgb(t)
             colors.append(tuple(int(v * brightness) for v in c))
         return colors
 

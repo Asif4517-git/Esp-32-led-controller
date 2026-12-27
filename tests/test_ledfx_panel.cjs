@@ -110,3 +110,11 @@ test('Spectrum palette selection enables its renderer without selecting another 
     assert.equal(h.run("lfPalettePatch('spectrum',null,'#12ab34').gradient"),'#12ab34');
     assert.equal(h.run("lfPalettePatch('spectrum',null,'#12ab34').palette_enabled"),true);
 });
+
+test('managed effects use the whole palette without editing native colours',()=>{
+    const h=harness();
+    h.run("LFX.schemas.effects={rainbow:{schema:{properties:{controller_palette:{default:null},background_color:{format:'color'}}}},energy:{schema:{properties:{controller_palette:{default:null},color_lows:{format:'color'}}}}};var palette='linear-gradient(90deg,#ff0000 0%,#0000ff 100%)'");
+    assert.equal(h.run("lfPaletteTarget('rainbow')"),'rainbow');
+    assert.equal(h.run("JSON.stringify(lfPalettePatch('rainbow',palette))"),h.run('JSON.stringify({controller_palette:palette})'));
+    assert.equal(h.run("JSON.stringify(lfPalettePatch('energy',null,'#12ab34'))"),'{"controller_palette":"#12ab34"}');
+});

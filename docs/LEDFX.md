@@ -120,25 +120,17 @@ Spectrum virtual, WLED reporting live DDP, unchanged controller frame count
 while LedFx owns the strip, and Off returning frames to the controller.
 Audio stayed muted; a real music listening/reactivity check remains manual.
 
-Colour palettes: the effect workspace reuses every palette returned by the existing WLED /api/palettes catalogue, with previews, search, a solid colour picker and Default colours. Gradient-capable LedFx effects receive the full gradient; effects such as Energy and Scroll receive sampled low/mid/high colours. Fixed-colour effects (such as Rainbow, and Spectrum on an unextended external LedFx instance) keep their selected effect and show a clear unavailable message instead of palette controls. Palette and solid-colour changes never select a different effect; they only patch supported colour settings. Dynamic WLED palettes are labelled snapshots: their current colours are copied, not their WLED animation. Changes are saved as ordinary per-output LedFx effect settings; selection is recovered from these values after reload. No WLED palette IDs are sent to LedFx.
+The palette picker shows the WLED catalogue, previews, a solid colour picker,
+and **Default colours**. The controller's LedFx on port 8889 can apply a full
+palette to every effect, including Rainbow and other effects without a native
+palette field. The palette follows the effect's animation and pixel brightness.
+Black pixels stay black. **Default colours** removes the palette and returns to
+the effect's saved colours. Palette choices save with the current effect on each
+output. Dynamic WLED palettes use snapshots of their colours. Matrix, screen,
+image, and input effects still need their normal layout or source.
 
+Old Spectrum settings still load. Separately launched LedFx shows the palette
+controls supported by its own effect schemas.
 
-### Spectrum palettes in the managed instance
-
-The controller-owned LedFx on port 8889 loads `ledfx_spectrum.py` through
-`ledfx_runner.py` before reading effects and schemas. It extends the existing
-Spectrum class with a validated `gradient` and `palette_enabled` setting, using
-its original frequency, transient and decay filters. Palette colours span the
-strip; each pixel retains the original Spectrum peak envelope. Values are bounded
-and silence remains zero. The original RGB rendering is unchanged while
-**Use palette colours** is off (the default for old configurations).
-
-Selecting any palette or solid colour enables palette rendering automatically;
-**Default colours** or switching **Use palette colours** off restores original
-RGB rendering. Spectrum remains selected, and these settings persist in LedFx.
-The extension changes neither installed package files nor ESP32 firmware. It was
-tested against the isolated LedFx 2.2.0 runtime. Separately launched LedFx instances
-do not load this extension; their actual schema determines available controls.
-
-Focused renderer tests (no audio playback):
-`.ledfx-runtime\Scripts\python.exe -m unittest discover -s tests -p test_ledfx_spectrum.py -v`
+Focused renderer tests without audio playback:
+`.ledfx-runtime\Scripts\python.exe -m unittest discover -s tests -p test_ledfx_palettes.py -v`

@@ -21,6 +21,7 @@ function lfPaletteProperties(type){
 }
 function lfPalettePatch(type,gradient,solid){
     const props=lfPaletteProperties(type),patch={},stops=solid?null:lfPaletteStops(gradient);
+    if(props.controller_palette)return {controller_palette:solid||gradient};
     const groups=[['lows_color','color_lows','color_low','low_band','color_beat','color_min','color'],['color_mid','color_mids','mid_band','mids_color','hit_color','color_scan','color_bar','text_color'],['color_high','high_band','high_color','sparks_color','strobe_color','color_max']];
     if(props.gradient)patch.gradient=solid||gradient;
     groups.forEach((keys,i)=>keys.forEach(key=>{if(props[key]?.format==='color'||props[key]?.type==='color')patch[key]=solid||lfPaletteSample(stops,i/2);}));
@@ -53,7 +54,11 @@ function lfPaletteRender(){
     const supported=Object.keys(lfPalettePatch(type,null,'#ff0000')).length>0,target=lfPaletteTarget(type),available=!!LFX.selected&&!!target;
     lf('lfPaletteReset').hidden=!supported;lf('lfPaletteReset').disabled=!supported;lf('lfSolid').disabled=!available;
     lf('lfPaletteSearch').closest('label').hidden=!available;lf('lfPaletteList').hidden=!available;lf('lfSolidLabel').hidden=!available;
-    lf('lfPaletteNote').textContent=!available?'This effect has fixed colours in LedFx. Colour palettes are unavailable for it; your effect will stay selected.':props.gradient?'Pick a palette to recolour this output without changing its effect.':'Pick colours for this effect. The palette supplies its bass, middle and high colours (or its single colour).';
+    lf('lfPaletteNote').textContent=!available
+        ?'This LedFx instance offers no palette control for this effect. Use the controller’s LedFx to recolour it.'
+        :props.controller_palette||props.gradient
+            ?'Pick a palette to change the colours while keeping the effect.'
+            :'The palette supplies the colours this effect supports.';
     const search=lf('lfPaletteSearch').value.trim().toLowerCase(),list=lf('lfPaletteList');list.replaceChildren();
     for(const item of LF_PALETTES.items.filter(p=>p.name.toLowerCase().includes(search))){
         const button=lfNode('button',undefined,'lf-palette-item'),label=lfNode('span',item.name+(item.dynamic?' · snapshot':'')),bar=lfNode('span',undefined,'lf-palette-bar');
@@ -68,14 +73,15 @@ function lfPaletteSync(){
     const key=`effect:${LFX.selected}:${effect.type}:palette`;if(LFX.dirty.has(key))return;
     const match=LF_PALETTES.items.find(item=>{const patch=lfPalettePatch(effect.type,item.gradient);return Object.keys(patch).length&&Object.entries(patch).every(([k,v])=>String(effect.config[k]).toLowerCase()===String(v).toLowerCase());});
     for(const b of lf('lfPaletteList').querySelectorAll('button')){const active=!!match&&b.dataset.palette===match.value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
-    lf('lfPaletteSelection').textContent=match?match.name:'Custom / effect colours';
+    lf('lfPaletteSelection').textContent=match?match.name:effect.config.controller_palette?'Custom colour':'Effect colours';
 }
 async function lfPaletteInit(){
     lf('lfPaletteSearch').addEventListener('input',lfPaletteRender);
     lf('lfSolid').addEventListener('change',e=>lfPaletteApply(e.target,null,e.target.value));
     lf('lfPaletteReset').addEventListener('click',e=>{
         const id=LFX.selected,type=LFX.virtuals[id]?.effect?.type,props=lfPaletteProperties(type),keys=Object.keys(lfPalettePatch(type,null,'#ff0000'));
-        const patch=Object.fromEntries(keys.filter(k=>props[k]?.default!==undefined).map(k=>[k,props[k].default]));
+        const patch=props.controller_palette?{controller_palette:null}:
+            Object.fromEntries(keys.filter(k=>props[k]?.default!==undefined).map(k=>[k,props[k].default]));
         if(keys.length)lfAction(e.target,`effect:${id}:${type}:palette`,host=>lfPaletteWrite(host,id,type,patch));
     });
     try{const data=await apiGet('/api/palettes');LF_PALETTES.items=(data.items||[]).filter(p=>lfPaletteStops(p.gradient).length);LF_PALETTES.error='No palettes available. Check the WLED connection.';}catch{LF_PALETTES.error='Palettes unavailable. Check the WLED connection and reload.';}
